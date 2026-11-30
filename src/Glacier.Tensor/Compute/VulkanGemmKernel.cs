@@ -710,6 +710,19 @@ void main() {
             VulkanDriver.CmdDispatch(cmd, gridX, gridY, 1);
         }
 
+        private void SubmitAndWait(IntPtr cmd)
+        {
+            IntPtr* pCmds = stackalloc IntPtr[1] { cmd };
+            var submitInfo = new VulkanDriver.VkSubmitInfo
+            {
+                sType = VulkanDriver.VK_STRUCTURE_TYPE_SUBMIT_INFO,
+                commandBufferCount = 1,
+                pCommandBuffers = (IntPtr)pCmds
+            };
+            VulkanDriver.Check(VulkanDriver.QueueSubmit(_context!.QueueHandle, 1, ref submitInfo, IntPtr.Zero), "vkQueueSubmit");
+            _context.Synchronize();
+        }
+
         public bool Execute(Tensor<float> a, Tensor<float> b, Tensor<float> c)
         {
             ArgumentNullException.ThrowIfNull(a);
@@ -802,7 +815,7 @@ void main() {
                     }
 
                     VulkanDriver.Check(VulkanDriver.EndCommandBuffer(cmd), "vkEndCommandBuffer");
-                    _context!.SubmitAndWait(cmd);
+                    SubmitAndWait(cmd);
 
                     fixed (float* pC = c.AsSpan())
                     {
@@ -862,7 +875,7 @@ void main() {
                     }
                     RecordMemoryBarrier(cmd, VkPipelineStageTransferBit, VkPipelineStageComputeShaderBit, VkAccessTransferWriteBit, VkAccessShaderReadBit);
                     VulkanDriver.Check(VulkanDriver.EndCommandBuffer(cmd), "vkEndCommandBuffer(upload)");
-                    _context!.SubmitAndWait(cmd);
+                    SubmitAndWait(cmd);
                 }
             }
         }
@@ -896,7 +909,7 @@ void main() {
                         RecordMemoryBarrier(cmd, VkPipelineStageComputeShaderBit, VkPipelineStageHostBit, VkAccessShaderWriteBit, VkAccessHostReadBit);
                     }
                     VulkanDriver.Check(VulkanDriver.EndCommandBuffer(cmd), "vkEndCommandBuffer(resident)");
-                    _context!.SubmitAndWait(cmd);
+                    SubmitAndWait(cmd);
                     return true;
                 }
                 catch
@@ -927,7 +940,7 @@ void main() {
                     VulkanDriver.CmdCopyBuffer(cmd, _bufC, _stgC, 1, &copyC);
                     RecordMemoryBarrier(cmd, VkPipelineStageTransferBit, VkPipelineStageHostBit, VkAccessTransferWriteBit, VkAccessHostReadBit);
                     VulkanDriver.Check(VulkanDriver.EndCommandBuffer(cmd), "vkEndCommandBuffer(readback)");
-                    _context!.SubmitAndWait(cmd);
+                    SubmitAndWait(cmd);
                 }
 
                 fixed (float* pC = c)
