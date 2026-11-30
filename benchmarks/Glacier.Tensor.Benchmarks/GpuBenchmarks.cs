@@ -162,7 +162,23 @@ public static class GpuBenchmarks
 
             double avgMs = sw.Elapsed.TotalMilliseconds / iters;
             double gflops = (2.0 * size * size * size / (avgMs * 1e6));
-            Console.WriteLine($"  [Vulkan Copied {size}x{size}]  Latency: {avgMs:F3} ms | Throughput: {gflops:F1} GFLOPS ({gflops / 1000.0:F2} TFLOPS)");
+            Console.WriteLine($"  [Vulkan Copied {size}x{size}]   Latency: {avgMs:F3} ms | Throughput: {gflops:F1} GFLOPS ({gflops / 1000.0:F2} TFLOPS)");
+
+            VulkanGemmKernel.UploadBuffers(a.AsSpan(), b.AsSpan(), size, size, size);
+            VulkanGemmKernel.ExecuteResident(size, size, size);
+
+            var swRes = Stopwatch.StartNew();
+            for (int i = 0; i < iters; i++)
+            {
+                VulkanGemmKernel.ExecuteResident(size, size, size);
+            }
+            swRes.Stop();
+
+            double avgMsRes = swRes.Elapsed.TotalMilliseconds / iters;
+            double gflopsRes = (2.0 * size * size * size / (avgMsRes * 1e6));
+            double vkSpeedup = avgMs / avgMsRes;
+            Console.WriteLine($"  [Vulkan Resident {size}x{size}] Latency: {avgMsRes:F3} ms | Throughput: {gflopsRes:F1} GFLOPS ({gflopsRes / 1000.0:F2} TFLOPS)");
+            Console.WriteLine($"  -> Speedup: {vkSpeedup:F2}x lower latency bypassing Vulkan staging copies");
         }
     }
 }

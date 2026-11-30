@@ -166,6 +166,25 @@ public unsafe class M31GpuHardeningTests
         }
     }
 
+    [Fact]
+    public void VulkanGemmKernel_Resident_MatchesCpuReference()
+    {
+        if (!VulkanGemmKernel.IsSupported) return;
+
+        const int m = 97, k = 65, n = 83;
+        using var a = TensorFloatExtensions.RandomUniform([m, k], -1f, 1f, seed: 711);
+        using var b = TensorFloatExtensions.RandomUniform([k, n], -1f, 1f, seed: 712);
+        using var cGpu = new Tensor<float>(m, n);
+        using var cCpu = new Tensor<float>(m, n);
+
+        VulkanGemmKernel.UploadBuffers(a.AsSpan(), b.AsSpan(), m, k, n);
+        Assert.True(VulkanGemmKernel.ExecuteResident(m, k, n));
+        VulkanGemmKernel.ReadbackBufferC(cGpu.AsSpan(), m, n);
+
+        GemmKernels.MatMul(a, b, cCpu);
+        AssertMatrixClose(cGpu, cCpu, 1e-3f, "VulkanGemmKernel.ExecuteResident");
+    }
+
     [Theory]
     [InlineData(false, false)]
     [InlineData(false, true)]

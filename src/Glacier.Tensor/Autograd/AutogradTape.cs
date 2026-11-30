@@ -95,15 +95,12 @@ public sealed class AutogradTape : IDisposable
 
         try
         {
-            Tensor<float> RentTemp(in Shape8 shape) =>
-                !prevBackward ? _scratchArena.RentZeroed(shape) : new Tensor<float>(shape);
-
             for (int i = 0; i < _entries.Count; i++)
             {
                 intermediateOutputs.Add(_entries[i].Output);
             }
 
-            var seedPassGrad = RentTemp(seedTarget.Shape);
+            var seedPassGrad = RentTemp(prevBackward, _scratchArena, seedTarget.Shape);
             if (seededDefault)
             {
                 seedPassGrad.Fill(1.0f);
@@ -113,34 +110,6 @@ public sealed class AutogradTape : IDisposable
                 Tensor<float>.CopyElements(seedTarget.Grad, seedPassGrad);
             }
             passGrads[seedTarget] = seedPassGrad;
-
-            void AccumulateTarget(Tensor<float> target, Tensor<float> gradDelta)
-            {
-                if (intermediateOutputs.Contains(target))
-                {
-                    if (target.ElementCount == 0 || gradDelta.ElementCount == 0)
-                    {
-                        return;
-                    }
-
-                    if (!passGrads.TryGetValue(target, out var passGrad))
-                    {
-                        passGrad = RentTemp(target.Shape);
-                        passGrads[target] = passGrad;
-                    }
-
-                    AccumulateIntoExistingGrad(target.Shape, passGrad, gradDelta);
-
-                    if (!ReferenceEquals(target, seedTarget) && target.Grad != null)
-                    {
-                        AccumulateIntoExistingGrad(target.Shape, target.Grad, gradDelta);
-                    }
-                }
-                else
-                {
-                    AccumulateGradient(target, gradDelta);
-                }
-            }
 
             // Reverse topological traversal over tape entries
             for (int i = _entries.Count - 1; i >= 0; i--)
@@ -153,21 +122,21 @@ public sealed class AutogradTape : IDisposable
                     case AutogradOp.Add:
                     {
                         if (entry.Input0?.RequiresGrad == true)
-                            AccumulateTarget(entry.Input0, dY);
+                            AccumulateTarget(entry.Input0, dY, prevBackward, _scratchArena, intermediateOutputs, passGrads, seedTarget);
                         if (entry.Input1?.RequiresGrad == true)
-                            AccumulateTarget(entry.Input1, dY);
+                            AccumulateTarget(entry.Input1, dY, prevBackward, _scratchArena, intermediateOutputs, passGrads, seedTarget);
                         break;
                     }
 
                     case AutogradOp.Subtract:
                     {
                         if (entry.Input0?.RequiresGrad == true)
-                            AccumulateTarget(entry.Input0, dY);
+                            AccumulateTarget(entry.Input0, dY, prevBackward, _scratchArena, intermediateOutputs, passGrads, seedTarget);
                         if (entry.Input1?.RequiresGrad == true)
                         {
-                            using var negDy = RentTemp(dY.Shape);
+                            using var negDy = RentTemp(prevBackward, _scratchArena, dY.Shape);
                             ElementwiseKernels.Scale(dY, -1.0f, negDy);
-                            AccumulateTarget(entry.Input1, negDy);
+                            AccumulateTarget(entry.Input1, negDy, prevBackward, _scratchArena, intermediateOutputs, passGrads, seedTarget);
                         }
                         break;
                     }
@@ -176,15 +145,15 @@ public sealed class AutogradTape : IDisposable
                     {
                         if (entry.Input0?.RequiresGrad == true && entry.Input1 != null)
                         {
-                            using var da = RentTemp(entry.Input0.Shape);
+                            using var da = RentTemp(prevBackward, _scratchArena, entry.Input0.Shape);
                             ElementwiseKernels.Multiply(dY, entry.Input1, da);
-                            AccumulateTarget(entry.Input0, da);
+                            AccumulateTarget(entry.Input0, da, prevBackward, _scratchArena, intermediateOutputs, passGrads, seedTarget);
                         }
                         if (entry.Input1?.RequiresGrad == true && entry.Input0 != null)
                         {
-                            using var db = RentTemp(entry.Input1.Shape);
+                            using var db = RentTemp(prevBackward, _scratchArena, entry.Input1.Shape);
                             ElementwiseKernels.Multiply(dY, entry.Input0, db);
-                            AccumulateTarget(entry.Input1, db);
+                            AccumulateTarget(entry.Input1, db, prevBackward, _scratchArena, intermediateOutputs, passGrads, seedTarget);
                         }
                         break;
                     }
@@ -193,9 +162,9 @@ public sealed class AutogradTape : IDisposable
                     {
                         if (entry.Input0?.RequiresGrad == true)
                         {
-                            using var da = RentTemp(entry.Input0.Shape);
+                            using var da = RentTemp(prevBackward, _scratchArena, entry.Input0.Shape);
                             ElementwiseKernels.Scale(dY, entry.Scalar, da);
-                            AccumulateTarget(entry.Input0, da);
+                            AccumulateTarget(entry.Input0, da, prevBackward, _scratchArena, intermediateOutputs, passGrads, seedTarget);
                         }
                         break;
                     }
@@ -220,12 +189,12 @@ public sealed class AutogradTape : IDisposable
                             // dA = dY * B^T  ([M, N] * [N, K] -> [M, K])
                             if (a.RequiresGrad)
                             {
-                                using var da = RentTemp(a.Shape);
+                                using var da = RentTemp(prevBackward, _scratchArena, a.Shape);
                                 using var da2d = a.Rank == 2
                                     ? null
                                     : new Tensor<float>(da.MemoryBlock, new Shape8([mFlat, k]), Strides8.ComputeContiguous(new Shape8([mFlat, k])), da.ElementOffset, addRef: true);
                                 GpuAccelerator.AcceleratedMatMul(dYMat, b, da2d ?? da, transposeA: false, transposeB: true, GpuTarget.Auto);
-                                AccumulateTarget(a, da);
+                                AccumulateTarget(a, da, prevBackward, _scratchArena, intermediateOutputs, passGrads, seedTarget);
                             }
 
                             // dB = A^T * dY  ([K, M] * [M, N] -> [K, N])
@@ -236,9 +205,9 @@ public sealed class AutogradTape : IDisposable
                                 using var a2d = a.Rank == 2
                                     ? null
                                     : new Tensor<float>(aSrc.MemoryBlock, new Shape8([mFlat, k]), Strides8.ComputeContiguous(new Shape8([mFlat, k])), aSrc.ElementOffset, addRef: true);
-                                using var db = RentTemp(b.Shape);
+                                using var db = RentTemp(prevBackward, _scratchArena, b.Shape);
                                 GpuAccelerator.AcceleratedMatMul(a2d ?? a, dYMat, db, transposeA: true, transposeB: false, GpuTarget.Auto);
-                                AccumulateTarget(b, db);
+                                AccumulateTarget(b, db, prevBackward, _scratchArena, intermediateOutputs, passGrads, seedTarget);
                             }
                         }
                         break;
@@ -248,9 +217,9 @@ public sealed class AutogradTape : IDisposable
                     {
                         if (entry.Input0?.RequiresGrad == true)
                         {
-                            using var dx = RentTemp(entry.Input0.Shape);
+                            using var dx = RentTemp(prevBackward, _scratchArena, entry.Input0.Shape);
                             ElementwiseKernels.ReLUBackward(dY, entry.Input0, dx);
-                            AccumulateTarget(entry.Input0, dx);
+                            AccumulateTarget(entry.Input0, dx, prevBackward, _scratchArena, intermediateOutputs, passGrads, seedTarget);
                         }
                         break;
                     }
@@ -261,16 +230,16 @@ public sealed class AutogradTape : IDisposable
                         {
                             // dx = dy * y * (1 - y)
                             var y = entry.Output;
-                            using var oneMinusY = RentTemp(y.Shape);
+                            using var oneMinusY = RentTemp(prevBackward, _scratchArena, y.Shape);
                             oneMinusY.Fill(1.0f);
                             ElementwiseKernels.Subtract(oneMinusY, y, oneMinusY);
 
-                            using var dyTimesY = RentTemp(y.Shape);
+                            using var dyTimesY = RentTemp(prevBackward, _scratchArena, y.Shape);
                             ElementwiseKernels.Multiply(dY, y, dyTimesY);
 
-                            using var dx = RentTemp(y.Shape);
+                            using var dx = RentTemp(prevBackward, _scratchArena, y.Shape);
                             ElementwiseKernels.Multiply(dyTimesY, oneMinusY, dx);
-                            AccumulateTarget(entry.Input0, dx);
+                            AccumulateTarget(entry.Input0, dx, prevBackward, _scratchArena, intermediateOutputs, passGrads, seedTarget);
                         }
                         break;
                     }
@@ -279,9 +248,9 @@ public sealed class AutogradTape : IDisposable
                     {
                         if (entry.Input0?.RequiresGrad == true)
                         {
-                            using var dx = RentTemp(entry.Input0.Shape);
+                            using var dx = RentTemp(prevBackward, _scratchArena, entry.Input0.Shape);
                             ElementwiseKernels.GELUBackward(dY, entry.Input0, dx);
-                            AccumulateTarget(entry.Input0, dx);
+                            AccumulateTarget(entry.Input0, dx, prevBackward, _scratchArena, intermediateOutputs, passGrads, seedTarget);
                         }
                         break;
                     }
@@ -290,9 +259,9 @@ public sealed class AutogradTape : IDisposable
                     {
                         if (entry.Input0?.RequiresGrad == true)
                         {
-                            using var dx = RentTemp(entry.Input0.Shape);
+                            using var dx = RentTemp(prevBackward, _scratchArena, entry.Input0.Shape);
                             ElementwiseKernels.SoftmaxBackward(dY, entry.Output, dx, entry.IntParam0);
-                            AccumulateTarget(entry.Input0, dx);
+                            AccumulateTarget(entry.Input0, dx, prevBackward, _scratchArena, intermediateOutputs, passGrads, seedTarget);
                         }
                         break;
                     }
@@ -303,24 +272,24 @@ public sealed class AutogradTape : IDisposable
                         var w = entry.Input1;
                         float eps = entry.Scalar > 0 ? entry.Scalar : 1e-5f;
 
-                        Tensor<float>? da = a?.RequiresGrad == true ? RentTemp(a.Shape) : null;
-                        Tensor<float>? dw = w?.RequiresGrad == true ? RentTemp(w.Shape) : null;
+                        Tensor<float>? da = a?.RequiresGrad == true ? RentTemp(prevBackward, _scratchArena, a.Shape) : null;
+                        Tensor<float>? dw = w?.RequiresGrad == true ? RentTemp(prevBackward, _scratchArena, w.Shape) : null;
 
                         if (da != null || dw != null)
                         {
                             using var scopedDa = da;
                             using var scopedDw = dw;
-                            using var dummyDa = da == null ? RentTemp(a!.Shape) : null;
+                            using var dummyDa = da == null ? RentTemp(prevBackward, _scratchArena, a!.Shape) : null;
 
                             ElementwiseKernels.RMSNormBackward(dY, a!, w, da ?? dummyDa!, dw, eps);
 
                             if (da != null)
                             {
-                                AccumulateTarget(a!, da);
+                                AccumulateTarget(a!, da, prevBackward, _scratchArena, intermediateOutputs, passGrads, seedTarget);
                             }
                             if (dw != null)
                             {
-                                AccumulateTarget(w!, dw);
+                                AccumulateTarget(w!, dw, prevBackward, _scratchArena, intermediateOutputs, passGrads, seedTarget);
                             }
                         }
                         break;
@@ -333,22 +302,22 @@ public sealed class AutogradTape : IDisposable
                         var beta = entry.Input2;
                         float eps = entry.Scalar > 0 ? entry.Scalar : 1e-5f;
 
-                        Tensor<float>? da = a?.RequiresGrad == true ? RentTemp(a.Shape) : null;
-                        Tensor<float>? dGamma = gamma?.RequiresGrad == true ? RentTemp(gamma.Shape) : null;
-                        Tensor<float>? dBeta = beta?.RequiresGrad == true ? RentTemp(beta.Shape) : null;
+                        Tensor<float>? da = a?.RequiresGrad == true ? RentTemp(prevBackward, _scratchArena, a.Shape) : null;
+                        Tensor<float>? dGamma = gamma?.RequiresGrad == true ? RentTemp(prevBackward, _scratchArena, gamma.Shape) : null;
+                        Tensor<float>? dBeta = beta?.RequiresGrad == true ? RentTemp(prevBackward, _scratchArena, beta.Shape) : null;
 
                         if (da != null || dGamma != null || dBeta != null)
                         {
                             using var scopedDa = da;
                             using var scopedDGamma = dGamma;
                             using var scopedDBeta = dBeta;
-                            using var dummyDa = da == null ? RentTemp(a!.Shape) : null;
+                            using var dummyDa = da == null ? RentTemp(prevBackward, _scratchArena, a!.Shape) : null;
 
                             ElementwiseKernels.LayerNormBackward(dY, a!, gamma, da ?? dummyDa!, dGamma, dBeta, eps);
 
-                            if (da != null) AccumulateTarget(a!, da);
-                            if (dGamma != null) AccumulateTarget(gamma!, dGamma);
-                            if (dBeta != null) AccumulateTarget(beta!, dBeta);
+                            if (da != null) AccumulateTarget(a!, da, prevBackward, _scratchArena, intermediateOutputs, passGrads, seedTarget);
+                            if (dGamma != null) AccumulateTarget(gamma!, dGamma, prevBackward, _scratchArena, intermediateOutputs, passGrads, seedTarget);
+                            if (dBeta != null) AccumulateTarget(beta!, dBeta, prevBackward, _scratchArena, intermediateOutputs, passGrads, seedTarget);
                         }
                         break;
                     }
@@ -358,7 +327,7 @@ public sealed class AutogradTape : IDisposable
                         if (entry.Input0?.RequiresGrad == true)
                         {
                             using var dx = dY.Transpose(entry.IntParam0, entry.IntParam1);
-                            AccumulateTarget(entry.Input0, dx);
+                            AccumulateTarget(entry.Input0, dx, prevBackward, _scratchArena, intermediateOutputs, passGrads, seedTarget);
                         }
                         break;
                     }
@@ -368,7 +337,7 @@ public sealed class AutogradTape : IDisposable
                         if (entry.Input0?.RequiresGrad == true)
                         {
                             using var dx = dY.Reshape(entry.Input0.Shape.AsSpan());
-                            AccumulateTarget(entry.Input0, dx);
+                            AccumulateTarget(entry.Input0, dx, prevBackward, _scratchArena, intermediateOutputs, passGrads, seedTarget);
                         }
                         break;
                     }
@@ -382,7 +351,7 @@ public sealed class AutogradTape : IDisposable
                             {
                                 if (!passGrads.TryGetValue(src, out var passGrad))
                                 {
-                                    passGrad = RentTemp(src.Shape);
+                                    passGrad = RentTemp(prevBackward, _scratchArena, src.Shape);
                                     passGrads[src] = passGrad;
                                 }
                                 using (var passSlice = passGrad.Slice(entry.IntParam0, entry.IntParam1, entry.IntParam2))
@@ -409,7 +378,7 @@ public sealed class AutogradTape : IDisposable
                     {
                         if (entry.Input0?.RequiresGrad == true)
                         {
-                            AccumulateTarget(entry.Input0, dY);
+                            AccumulateTarget(entry.Input0, dY, prevBackward, _scratchArena, intermediateOutputs, passGrads, seedTarget);
                         }
                         break;
                     }
@@ -421,9 +390,9 @@ public sealed class AutogradTape : IDisposable
                         if (pred?.RequiresGrad == true && targets != null)
                         {
                             float dLoss = GetScalar(dY);
-                            using var dPred = RentTemp(pred.Shape);
+                            using var dPred = RentTemp(prevBackward, _scratchArena, pred.Shape);
                             Losses.LossFunctions.ComputeMSEGradient(pred, targets, dPred, dLoss);
-                            AccumulateTarget(pred, dPred);
+                            AccumulateTarget(pred, dPred, prevBackward, _scratchArena, intermediateOutputs, passGrads, seedTarget);
                         }
                         break;
                     }
@@ -435,9 +404,9 @@ public sealed class AutogradTape : IDisposable
                         if (pred?.RequiresGrad == true && targets != null)
                         {
                             float dLoss = GetScalar(dY);
-                            using var dPred = RentTemp(pred.Shape);
+                            using var dPred = RentTemp(prevBackward, _scratchArena, pred.Shape);
                             Losses.LossFunctions.ComputeBinaryCrossEntropyGradient(pred, targets, dPred, dLoss);
-                            AccumulateTarget(pred, dPred);
+                            AccumulateTarget(pred, dPred, prevBackward, _scratchArena, intermediateOutputs, passGrads, seedTarget);
                         }
                         break;
                     }
@@ -449,9 +418,9 @@ public sealed class AutogradTape : IDisposable
                         if (logits?.RequiresGrad == true && targets != null)
                         {
                             float dLoss = GetScalar(dY);
-                            using var dLogits = RentTemp(logits.Shape);
+                            using var dLogits = RentTemp(prevBackward, _scratchArena, logits.Shape);
                             Losses.LossFunctions.ComputeCrossEntropyGradient(logits, targets, dLogits, dLoss);
-                            AccumulateTarget(logits, dLogits);
+                            AccumulateTarget(logits, dLogits, prevBackward, _scratchArena, intermediateOutputs, passGrads, seedTarget);
                         }
                         break;
                     }
@@ -463,9 +432,9 @@ public sealed class AutogradTape : IDisposable
                         if (logits?.RequiresGrad == true && targets != null)
                         {
                             float dLoss = GetScalar(dY);
-                            using var dLogits = RentTemp(logits.Shape);
+                            using var dLogits = RentTemp(prevBackward, _scratchArena, logits.Shape);
                             Losses.LossFunctions.ComputeCategoricalCrossEntropyGradient(logits, targets, dLogits, entry.Scalar, dLoss);
-                            AccumulateTarget(logits, dLogits);
+                            AccumulateTarget(logits, dLogits, prevBackward, _scratchArena, intermediateOutputs, passGrads, seedTarget);
                         }
                         break;
                     }
@@ -477,9 +446,9 @@ public sealed class AutogradTape : IDisposable
                         if (logits?.RequiresGrad == true && targets != null)
                         {
                             float dLoss = GetScalar(dY);
-                            using var dLogits = RentTemp(logits.Shape);
+                            using var dLogits = RentTemp(prevBackward, _scratchArena, logits.Shape);
                             Losses.LossFunctions.ComputeBrierScoreGradient(logits, targets, dLogits, dLoss);
-                            AccumulateTarget(logits, dLogits);
+                            AccumulateTarget(logits, dLogits, prevBackward, _scratchArena, intermediateOutputs, passGrads, seedTarget);
                         }
                         break;
                     }
@@ -500,6 +469,45 @@ public sealed class AutogradTape : IDisposable
         if (!retainGraph)
         {
             _entries.Clear();
+        }
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static Tensor<float> RentTemp(bool prevBackward, AutogradScratchArena scratchArena, in Shape8 shape) =>
+        !prevBackward ? scratchArena.RentZeroed(shape) : new Tensor<float>(shape);
+
+    private static void AccumulateTarget(
+        Tensor<float> target,
+        Tensor<float> gradDelta,
+        bool prevBackward,
+        AutogradScratchArena scratchArena,
+        HashSet<Tensor<float>> intermediateOutputs,
+        Dictionary<Tensor<float>, Tensor<float>> passGrads,
+        Tensor<float> seedTarget)
+    {
+        if (intermediateOutputs.Contains(target))
+        {
+            if (target.ElementCount == 0 || gradDelta.ElementCount == 0)
+            {
+                return;
+            }
+
+            if (!passGrads.TryGetValue(target, out var passGrad))
+            {
+                passGrad = RentTemp(prevBackward, scratchArena, target.Shape);
+                passGrads[target] = passGrad;
+            }
+
+            AccumulateIntoExistingGrad(target.Shape, passGrad, gradDelta);
+
+            if (!ReferenceEquals(target, seedTarget) && target.Grad != null)
+            {
+                AccumulateIntoExistingGrad(target.Shape, target.Grad, gradDelta);
+            }
+        }
+        else
+        {
+            AccumulateGradient(target, gradDelta);
         }
     }
 

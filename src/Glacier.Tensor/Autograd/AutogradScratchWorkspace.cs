@@ -244,6 +244,12 @@ public sealed unsafe class AutogradScratchWorkspace : IDisposable
 /// </summary>
 internal sealed unsafe class AutogradScratchArena : IDisposable
 {
+    private const int MaxThreadPoolSlabs = 16;
+    private const long MaxPooledSlabElements = 4L * 1024L * 1024L;
+
+    [ThreadStatic]
+    private static List<NativeMemoryBlock<float>>? t_slabPool;
+
     private readonly List<NativeMemoryBlock<float>> _slabs = new(8);
     private int _cursor;
     private bool _disposed;
@@ -266,7 +272,7 @@ internal sealed unsafe class AutogradScratchArena : IDisposable
             if (slab.IsDisposed || slab.ElementCount < count)
             {
                 slab.Dispose();
-                slab = new NativeMemoryBlock<float>(count, clear: true);
+                slab = AcquireSlab(count);
                 _slabs[_cursor] = slab;
             }
             else if (count > 0)
@@ -276,7 +282,7 @@ internal sealed unsafe class AutogradScratchArena : IDisposable
         }
         else
         {
-            slab = new NativeMemoryBlock<float>(count, clear: true);
+            slab = AcquireSlab(count);
             _slabs.Add(slab);
         }
 
@@ -284,14 +290,70 @@ internal sealed unsafe class AutogradScratchArena : IDisposable
         return new Tensor<float>(slab, shape, Strides8.ComputeContiguous(shape), 0, addRef: true);
     }
 
+    private static NativeMemoryBlock<float> AcquireSlab(long count)
+    {
+        var pool = t_slabPool;
+        if (pool != null && pool.Count > 0)
+        {
+            int bestIdx = -1;
+            long bestDiff = long.MaxValue;
+            for (int i = pool.Count - 1; i >= 0; i--)
+            {
+                var candidate = pool[i];
+                if (candidate.IsDisposed)
+                {
+                    pool.RemoveAt(i);
+                    if (bestIdx > i) bestIdx--;
+                    continue;
+                }
+
+                if (candidate.ElementCount >= count)
+                {
+                    long diff = candidate.ElementCount - count;
+                    if (diff < bestDiff)
+                    {
+                        bestDiff = diff;
+                        bestIdx = i;
+                        if (diff == 0) break;
+                    }
+                }
+            }
+
+            if (bestIdx >= 0)
+            {
+                var reused = pool[bestIdx];
+                pool.RemoveAt(bestIdx);
+                if (count > 0)
+                {
+                    NativeMemory.Clear(reused.Pointer, checked((nuint)count * sizeof(float)));
+                }
+                return reused;
+            }
+        }
+
+        return new NativeMemoryBlock<float>(count, clear: true);
+    }
+
     public void Dispose()
     {
         if (!_disposed)
         {
             _disposed = true;
+            var pool = t_slabPool ??= new List<NativeMemoryBlock<float>>(MaxThreadPoolSlabs);
             for (int i = 0; i < _slabs.Count; i++)
             {
-                _slabs[i].Dispose();
+                var slab = _slabs[i];
+                if (slab.HasExclusiveRef &&
+                    slab.ElementCount > 0 &&
+                    slab.ElementCount <= MaxPooledSlabElements &&
+                    pool.Count < MaxThreadPoolSlabs)
+                {
+                    pool.Add(slab);
+                }
+                else
+                {
+                    slab.Dispose();
+                }
             }
             _slabs.Clear();
         }

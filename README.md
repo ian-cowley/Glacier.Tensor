@@ -76,13 +76,14 @@ Measured with `dotnet run --project benchmarks/Glacier.Tensor.Benchmarks/Glacier
 
 | Benchmark | Backend | Latency | Throughput |
 | :--- | :--- | ---: | ---: |
-| **GEMM `1024 x 1024` FP32** | CPU (`GemmKernels.MatMul`) | `4.77 ms` | **449.80 GFLOPS** |
-| **GEMM `2048 x 2048` FP32** | CPU (`GemmKernels.MatMul`) | `33.10 ms` | **519.07 GFLOPS** |
-| **GEMM `2048 x 2048` FP32** | RTX 4060 Resident (`DeviceResidentTensor`) | `3.387 ms` | **5.07 TFLOPS** |
-| **GEMM `2048 x 2048` FP32** | D3D12 Resident (`D3D12GemmKernel`) | `3.917 ms` | **4.39 TFLOPS** |
-| **Autograd MLP `64x128->256->16`** | CPU (`Linear`+`LayerNorm`+`GELU`+`CrossEntropy`+`AdamW`) | `0.599 ms/step` | — |
+| **GEMM `1024 x 1024` FP32** | CPU (`GemmKernels.MatMul`) | `3.74 ms` | **574.23 GFLOPS** |
+| **GEMM `2048 x 2048` FP32** | CPU (`GemmKernels.MatMul`) | `24.02 ms` | **715.15 GFLOPS** |
+| **GEMM `2048 x 2048` FP32** | RTX 4060 Resident (`DeviceResidentTensor`) | `1.850 ms` | **9.28 TFLOPS** |
+| **GEMM `2048 x 2048` FP32** | Vulkan 1.3 Resident (`VulkanGemmKernel`) | `3.462 ms` | **4.96 TFLOPS** |
+| **GEMM `2048 x 2048` FP32** | D3D12 Resident (`D3D12GemmKernel`) | `3.626 ms` | **4.74 TFLOPS** |
+| **Autograd MLP `64x128->256->16`** | CPU (`Linear`+`LayerNorm`+`GELU`+`CrossEntropy`+`AdamW`) | `0.679 ms/step` | `7,054 B/step` alloc |
 
-See [docs/benchmarks.md](docs/benchmarks.md) for full Vulkan, copied-vs-resident GPU, and LoRA layer measurements.
+See [docs/benchmarks.md](docs/benchmarks.md) for copied vs. resident CUDA/D3D12/Vulkan numbers and Qwen 2.5 7B LoRA step latencies.
 
 ## Documentation
 

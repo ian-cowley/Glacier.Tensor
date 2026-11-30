@@ -13,7 +13,8 @@ namespace Glacier.Tensor.Compute;
 /// </summary>
 public static unsafe class ElementwiseKernels
 {
-    private const int ParallelElementThreshold = 32768;
+    private const int ParallelElementThreshold = 131072;
+    private const int ParallelActivationThreshold = 65536;
 
     private interface IBinaryOp
     {
@@ -221,7 +222,7 @@ public static unsafe class ElementwiseKernels
 
         if (inner == 1)
         {
-            if ((long)rows * cols >= 16384 && rows > 1)
+            if ((long)rows * cols >= ParallelActivationThreshold && rows > 1)
             {
                 Parallel.For(0, rows, r => SoftmaxRowSimd(pIn + (long)r * cols, pOut + (long)r * cols, cols));
             }
@@ -236,7 +237,7 @@ public static unsafe class ElementwiseKernels
         else
         {
             long outerStride = (long)cols * inner;
-            if ((long)rows * cols * inner >= 16384 && rows > 1)
+            if ((long)rows * cols * inner >= ParallelActivationThreshold && rows > 1)
             {
                 Parallel.For(0, rows, r =>
                 {
@@ -305,7 +306,7 @@ public static unsafe class ElementwiseKernels
 
         if (inner == 1)
         {
-            if ((long)rows * cols >= 16384 && rows > 1)
+            if ((long)rows * cols >= ParallelActivationThreshold && rows > 1)
             {
                 Parallel.For(0, rows, r => SoftmaxBackwardRowSimd(pGo + (long)r * cols, pY + (long)r * cols, pGi + (long)r * cols, cols));
             }
@@ -383,7 +384,7 @@ public static unsafe class ElementwiseKernels
         float* pG = gC != null ? gC.DataPointer : null;
         float* pB = bC != null ? bC.DataPointer : null;
 
-        if ((long)batch * d >= 16384 && batch > 1)
+        if ((long)batch * d >= ParallelActivationThreshold && batch > 1)
         {
             Parallel.For(0, batch, b =>
             {
@@ -452,7 +453,7 @@ public static unsafe class ElementwiseKernels
         if (pGg != null) new Span<float>(pGg, d).Clear();
         if (pGb != null) new Span<float>(pGb, d).Clear();
 
-        if ((long)batch * d >= 16384 && batch > 1 && pGg == null && pGb == null)
+        if ((long)batch * d >= ParallelActivationThreshold && batch > 1 && pGg == null && pGb == null)
         {
             Parallel.For(0, batch, b =>
             {
@@ -499,7 +500,7 @@ public static unsafe class ElementwiseKernels
         float* pIn = inC.DataPointer;
         float* pOut = outC.DataPointer;
 
-        if (n >= 16384)
+        if (n >= ParallelActivationThreshold)
         {
             ParallelChunked(n, (start, len) => GeluChunk(pIn + start, pOut + start, len));
         }
@@ -534,7 +535,7 @@ public static unsafe class ElementwiseKernels
         float* pIn = inC.DataPointer;
         float* pGi = giC.DataPointer;
 
-        if (n >= 16384)
+        if (n >= ParallelActivationThreshold)
         {
             ParallelChunked(n, (start, len) => GeluBackwardChunk(pGo + start, pIn + start, pGi + start, len));
         }
@@ -575,7 +576,7 @@ public static unsafe class ElementwiseKernels
         float* pOut = outC.DataPointer;
         float* pW = wC != null ? wC.DataPointer : null;
 
-        if ((long)batch * d >= 16384 && batch > 1)
+        if ((long)batch * d >= ParallelActivationThreshold && batch > 1)
         {
             Parallel.For(0, batch, b =>
             {
@@ -642,7 +643,7 @@ public static unsafe class ElementwiseKernels
             new Span<float>(pGw, d).Clear();
         }
 
-        if ((long)batch * d >= 16384 && batch > 1 && pGw == null)
+        if ((long)batch * d >= ParallelActivationThreshold && batch > 1 && pGw == null)
         {
             Parallel.For(0, batch, b =>
             {

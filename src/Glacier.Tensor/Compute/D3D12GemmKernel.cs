@@ -394,6 +394,15 @@ void main(uint3 gId : SV_GroupID, uint3 tId : SV_GroupThreadID)
         private ID3D12Resource? _uploadA;
         private ID3D12Resource? _uploadB;
         private ID3D12Resource? _readbackC;
+        private void* _mappedUploadA;
+        private void* _mappedUploadB;
+        private void* _mappedReadbackC;
+
+        private ResourceBarrier[]? _barriersUploadBegin;
+        private ResourceBarrier[]? _barriersComputeBegin;
+        private ResourceBarrier[]? _barriersComputeToReadback;
+        private ResourceBarrier[]? _barriersResidentBegin;
+        private ResourceBarrier[]? _barriersResidentEnd;
 
         private ulong _capA;
         private ulong _capB;
@@ -439,12 +448,43 @@ void main(uint3 gId : SV_GroupID, uint3 tId : SV_GroupThreadID)
                 }
             }
 
-            SafeDispose(ref _readbackC);
-            SafeDispose(ref _uploadB);
-            SafeDispose(ref _uploadA);
+            static void SafeUnmapAndDispose(ref ID3D12Resource? res, ref void* mappedPtr)
+            {
+                if (res is not null)
+                {
+                    if (mappedPtr != null)
+                    {
+                        try { res.Unmap(0); }
+                        catch (Exception ex)
+                        {
+                            System.Diagnostics.Trace.TraceWarning($"[D3D12GemmKernel] Unmap warning: {ex.Message}");
+                        }
+                        mappedPtr = null;
+                    }
+                    try { res.Dispose(); }
+                    catch (Exception ex)
+                    {
+                        System.Diagnostics.Trace.TraceWarning($"[D3D12GemmKernel] Dispose warning for {nameof(ID3D12Resource)}: {ex.Message}");
+                    }
+                    res = null;
+                }
+                else
+                {
+                    mappedPtr = null;
+                }
+            }
+
+            SafeUnmapAndDispose(ref _readbackC, ref _mappedReadbackC);
+            SafeUnmapAndDispose(ref _uploadB, ref _mappedUploadB);
+            SafeUnmapAndDispose(ref _uploadA, ref _mappedUploadA);
             SafeDispose(ref _devC);
             SafeDispose(ref _devB);
             SafeDispose(ref _devA);
+            _barriersUploadBegin = null;
+            _barriersComputeBegin = null;
+            _barriersComputeToReadback = null;
+            _barriersResidentBegin = null;
+            _barriersResidentEnd = null;
             _capA = 0;
             _capB = 0;
             _capC = 0;
@@ -735,34 +775,96 @@ void main(uint3 gId : SV_GroupID, uint3 tId : SV_GroupThreadID)
         private void EnsureBuffers(ulong bytesA, ulong bytesB, ulong bytesC)
         {
             const ulong initCap = 16 * 1024 * 1024; // 16 MB persistent GPU heap
-            if (_devA == null || _capA < bytesA)
+            bool rebuilt = false;
+
+            if (_devA == null || _uploadA == null || _mappedUploadA == null || _capA < bytesA)
             {
+                if (_uploadA != null)
+                {
+                    if (_mappedUploadA != null) { _uploadA.Unmap(0); _mappedUploadA = null; }
+                    _uploadA.Dispose();
+                    _uploadA = null;
+                }
                 _devA?.Dispose();
-                _uploadA?.Dispose();
                 ulong grown = _capA > (ulong.MaxValue / 3) * 2 ? bytesA : checked(_capA + (_capA >> 1));
                 _capA = Math.Max(bytesA, Math.Max(initCap, grown));
                 _devA = CreateDeviceBuffer(_capA);
                 _uploadA = CreateUploadBuffer(_capA);
+                void* pUpA = null;
+                _uploadA.Map(0, null, &pUpA);
+                _mappedUploadA = pUpA;
+                rebuilt = true;
             }
 
-            if (_devB == null || _capB < bytesB)
+            if (_devB == null || _uploadB == null || _mappedUploadB == null || _capB < bytesB)
             {
+                if (_uploadB != null)
+                {
+                    if (_mappedUploadB != null) { _uploadB.Unmap(0); _mappedUploadB = null; }
+                    _uploadB.Dispose();
+                    _uploadB = null;
+                }
                 _devB?.Dispose();
-                _uploadB?.Dispose();
                 ulong grown = _capB > (ulong.MaxValue / 3) * 2 ? bytesB : checked(_capB + (_capB >> 1));
                 _capB = Math.Max(bytesB, Math.Max(initCap, grown));
                 _devB = CreateDeviceBuffer(_capB);
                 _uploadB = CreateUploadBuffer(_capB);
+                void* pUpB = null;
+                _uploadB.Map(0, null, &pUpB);
+                _mappedUploadB = pUpB;
+                rebuilt = true;
             }
 
-            if (_devC == null || _capC < bytesC)
+            if (_devC == null || _readbackC == null || _mappedReadbackC == null || _capC < bytesC)
             {
+                if (_readbackC != null)
+                {
+                    if (_mappedReadbackC != null) { _readbackC.Unmap(0); _mappedReadbackC = null; }
+                    _readbackC.Dispose();
+                    _readbackC = null;
+                }
                 _devC?.Dispose();
-                _readbackC?.Dispose();
                 ulong grown = _capC > (ulong.MaxValue / 3) * 2 ? bytesC : checked(_capC + (_capC >> 1));
                 _capC = Math.Max(bytesC, Math.Max(initCap, grown));
                 _devC = CreateDeviceBuffer(_capC, ResourceFlags.AllowUnorderedAccess);
                 _readbackC = CreateReadbackBuffer(_capC);
+                void* pReadC = null;
+                _readbackC.Map(0, null, &pReadC);
+                _mappedReadbackC = pReadC;
+                rebuilt = true;
+            }
+
+            if (rebuilt || _barriersUploadBegin == null)
+            {
+                _barriersUploadBegin =
+                [
+                    ResourceBarrier.BarrierTransition(_devA!, ResourceStates.Common, ResourceStates.CopyDest),
+                    ResourceBarrier.BarrierTransition(_devB!, ResourceStates.Common, ResourceStates.CopyDest)
+                ];
+                _barriersComputeBegin =
+                [
+                    ResourceBarrier.BarrierTransition(_devA!, ResourceStates.CopyDest, ResourceStates.NonPixelShaderResource),
+                    ResourceBarrier.BarrierTransition(_devB!, ResourceStates.CopyDest, ResourceStates.NonPixelShaderResource),
+                    ResourceBarrier.BarrierTransition(_devC!, ResourceStates.Common, ResourceStates.UnorderedAccess)
+                ];
+                _barriersComputeToReadback =
+                [
+                    ResourceBarrier.BarrierTransition(_devC!, ResourceStates.UnorderedAccess, ResourceStates.CopySource),
+                    ResourceBarrier.BarrierTransition(_devA!, ResourceStates.NonPixelShaderResource, ResourceStates.Common),
+                    ResourceBarrier.BarrierTransition(_devB!, ResourceStates.NonPixelShaderResource, ResourceStates.Common)
+                ];
+                _barriersResidentBegin =
+                [
+                    ResourceBarrier.BarrierTransition(_devA!, ResourceStates.Common, ResourceStates.NonPixelShaderResource),
+                    ResourceBarrier.BarrierTransition(_devB!, ResourceStates.Common, ResourceStates.NonPixelShaderResource),
+                    ResourceBarrier.BarrierTransition(_devC!, ResourceStates.Common, ResourceStates.UnorderedAccess)
+                ];
+                _barriersResidentEnd =
+                [
+                    ResourceBarrier.BarrierTransition(_devC!, ResourceStates.UnorderedAccess, ResourceStates.Common),
+                    ResourceBarrier.BarrierTransition(_devA!, ResourceStates.NonPixelShaderResource, ResourceStates.Common),
+                    ResourceBarrier.BarrierTransition(_devB!, ResourceStates.NonPixelShaderResource, ResourceStates.Common)
+                ];
             }
         }
 
@@ -789,13 +891,20 @@ void main(uint3 gId : SV_GroupID, uint3 tId : SV_GroupThreadID)
 
         private void WaitForFenceValue(ulong targetFenceValue)
         {
-            if (_fence!.CompletedValue < targetFenceValue)
+            if (_fence!.CompletedValue >= targetFenceValue)
+                return;
+
+            for (int spin = 0; spin < 64; spin++)
             {
-                _fence.SetEventOnCompletion(targetFenceValue, _fenceEvent!);
-                if (!_fenceEvent!.WaitOne(FenceTimeoutMilliseconds))
-                {
-                    throw new TimeoutException($"Direct3D 12 GPU fence synchronization timed out after {FenceTimeoutMilliseconds} ms.");
-                }
+                Thread.SpinWait(8);
+                if (_fence.CompletedValue >= targetFenceValue)
+                    return;
+            }
+
+            _fence.SetEventOnCompletion(targetFenceValue, _fenceEvent!);
+            if (!_fenceEvent!.WaitOne(FenceTimeoutMilliseconds))
+            {
+                throw new TimeoutException($"Direct3D 12 GPU fence synchronization timed out after {FenceTimeoutMilliseconds} ms.");
             }
         }
 
@@ -889,29 +998,19 @@ void main(uint3 gId : SV_GroupID, uint3 tId : SV_GroupThreadID)
                     stage = D3D12ExecutionStage.HostUpload;
                     fixed (float* pA = a.AsSpan(), pB = b.AsSpan())
                     {
-                        void* pUpA = null;
-                        _uploadA!.Map(0, null, &pUpA);
-                        Buffer.MemoryCopy(pA, pUpA, bytesA, bytesA);
-                        _uploadA.Unmap(0);
-
-                        void* pUpB = null;
-                        _uploadB!.Map(0, null, &pUpB);
-                        Buffer.MemoryCopy(pB, pUpB, bytesB, bytesB);
-                        _uploadB.Unmap(0);
+                        Buffer.MemoryCopy(pA, _mappedUploadA, bytesA, bytesA);
+                        Buffer.MemoryCopy(pB, _mappedUploadB, bytesB, bytesB);
                     }
 
                     stage = D3D12ExecutionStage.CommandRecording;
                     var slot = AcquireExecutionSlot(out var cmdList);
 
                     // Copy to device buffers
-                    cmdList.ResourceBarrierTransition(_devA!, ResourceStates.Common, ResourceStates.CopyDest);
-                    cmdList.ResourceBarrierTransition(_devB!, ResourceStates.Common, ResourceStates.CopyDest);
+                    cmdList.ResourceBarrier(_barriersUploadBegin!);
                     cmdList.CopyBufferRegion(_devA!, 0, _uploadA!, 0, bytesA);
                     cmdList.CopyBufferRegion(_devB!, 0, _uploadB!, 0, bytesB);
 
-                    cmdList.ResourceBarrierTransition(_devA!, ResourceStates.CopyDest, ResourceStates.NonPixelShaderResource);
-                    cmdList.ResourceBarrierTransition(_devB!, ResourceStates.CopyDest, ResourceStates.NonPixelShaderResource);
-                    cmdList.ResourceBarrierTransition(_devC!, ResourceStates.Common, ResourceStates.UnorderedAccess);
+                    cmdList.ResourceBarrier(_barriersComputeBegin!);
 
                     // Bind pipeline and root signature
                     cmdList.SetComputeRootSignature(_rootSig!);
@@ -932,9 +1031,7 @@ void main(uint3 gId : SV_GroupID, uint3 tId : SV_GroupThreadID)
                     cmdList.Dispatch(gridX, gridY, 1);
 
                     // Transition C for readback and revert A, B
-                    cmdList.ResourceBarrierTransition(_devC!, ResourceStates.UnorderedAccess, ResourceStates.CopySource);
-                    cmdList.ResourceBarrierTransition(_devA!, ResourceStates.NonPixelShaderResource, ResourceStates.Common);
-                    cmdList.ResourceBarrierTransition(_devB!, ResourceStates.NonPixelShaderResource, ResourceStates.Common);
+                    cmdList.ResourceBarrier(_barriersComputeToReadback!);
 
                     cmdList.CopyBufferRegion(_readbackC!, 0, _devC!, 0, bytesC);
                     cmdList.ResourceBarrierTransition(_devC!, ResourceStates.CopySource, ResourceStates.Common);
@@ -949,10 +1046,7 @@ void main(uint3 gId : SV_GroupID, uint3 tId : SV_GroupThreadID)
                     stage = D3D12ExecutionStage.DeviceReadback;
                     fixed (float* pC = c.AsSpan())
                     {
-                        void* pRead = null;
-                        _readbackC!.Map(0, null, &pRead);
-                        Buffer.MemoryCopy(pRead, pC, bytesC, bytesC);
-                        _readbackC.Unmap(0);
+                        Buffer.MemoryCopy(_mappedReadbackC, pC, bytesC, bytesC);
                     }
 
                     if (_updateThreadDiagnostics)
@@ -1010,18 +1104,12 @@ void main(uint3 gId : SV_GroupID, uint3 tId : SV_GroupThreadID)
                 {
                     if (bytesA > 0)
                     {
-                        void* pUpA = null;
-                        _uploadA!.Map(0, null, &pUpA);
-                        Buffer.MemoryCopy(pA, pUpA, bytesA, bytesA);
-                        _uploadA.Unmap(0);
+                        Buffer.MemoryCopy(pA, _mappedUploadA, bytesA, bytesA);
                     }
 
                     if (bytesB > 0)
                     {
-                        void* pUpB = null;
-                        _uploadB!.Map(0, null, &pUpB);
-                        Buffer.MemoryCopy(pB, pUpB, bytesB, bytesB);
-                        _uploadB.Unmap(0);
+                        Buffer.MemoryCopy(pB, _mappedUploadB, bytesB, bytesB);
                     }
                 }
 
@@ -1037,8 +1125,7 @@ void main(uint3 gId : SV_GroupID, uint3 tId : SV_GroupThreadID)
 
         private void TransitionUpload(ID3D12GraphicsCommandList cmdList, ulong bytesA, ulong bytesB)
         {
-            cmdList.ResourceBarrierTransition(_devA!, ResourceStates.Common, ResourceStates.CopyDest);
-            cmdList.ResourceBarrierTransition(_devB!, ResourceStates.Common, ResourceStates.CopyDest);
+            cmdList.ResourceBarrier(_barriersUploadBegin!);
             if (bytesA > 0) cmdList.CopyBufferRegion(_devA!, 0, _uploadA!, 0, bytesA);
             if (bytesB > 0) cmdList.CopyBufferRegion(_devB!, 0, _uploadB!, 0, bytesB);
             cmdList.ResourceBarrierTransition(_devA!, ResourceStates.CopyDest, ResourceStates.Common);
@@ -1051,7 +1138,7 @@ void main(uint3 gId : SV_GroupID, uint3 tId : SV_GroupThreadID)
             ArgumentOutOfRangeException.ThrowIfNegative(n);
 
             ulong bytesC = checked((ulong)m * (ulong)n * sizeof(float));
-            if (_devC == null || _readbackC == null)
+            if (_devC == null || _readbackC == null || _mappedReadbackC == null)
                 throw new InvalidOperationException("GPU device buffers not allocated.");
             if (bytesC == 0)
                 return;
@@ -1070,10 +1157,7 @@ void main(uint3 gId : SV_GroupID, uint3 tId : SV_GroupThreadID)
 
                 fixed (float* pC = c)
                 {
-                    void* pRead = null;
-                    _readbackC!.Map(0, null, &pRead);
-                    Buffer.MemoryCopy(pRead, pC, bytesC, bytesC);
-                    _readbackC.Unmap(0);
+                    Buffer.MemoryCopy(_mappedReadbackC, pC, bytesC, bytesC);
                 }
             }
         }
@@ -1144,9 +1228,7 @@ void main(uint3 gId : SV_GroupID, uint3 tId : SV_GroupThreadID)
                     stage = D3D12ExecutionStage.CommandRecording;
                     var slot = AcquireExecutionSlot(out var cmdList);
 
-                    cmdList.ResourceBarrierTransition(_devA!, ResourceStates.Common, ResourceStates.NonPixelShaderResource);
-                    cmdList.ResourceBarrierTransition(_devB!, ResourceStates.Common, ResourceStates.NonPixelShaderResource);
-                    cmdList.ResourceBarrierTransition(_devC!, ResourceStates.Common, ResourceStates.UnorderedAccess);
+                    cmdList.ResourceBarrier(_barriersResidentBegin!);
 
                     cmdList.SetComputeRootSignature(_rootSig!);
                     cmdList.SetPipelineState(_pipelineState!);
@@ -1165,9 +1247,7 @@ void main(uint3 gId : SV_GroupID, uint3 tId : SV_GroupThreadID)
                     stage = D3D12ExecutionStage.Dispatch;
                     cmdList.Dispatch(gridX, gridY, 1);
 
-                    cmdList.ResourceBarrierTransition(_devC!, ResourceStates.UnorderedAccess, ResourceStates.Common);
-                    cmdList.ResourceBarrierTransition(_devA!, ResourceStates.NonPixelShaderResource, ResourceStates.Common);
-                    cmdList.ResourceBarrierTransition(_devB!, ResourceStates.NonPixelShaderResource, ResourceStates.Common);
+                    cmdList.ResourceBarrier(_barriersResidentEnd!);
 
                     stage = D3D12ExecutionStage.QueueExecution;
                     cmdList.Close();

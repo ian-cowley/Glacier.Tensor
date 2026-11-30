@@ -23,6 +23,7 @@ public sealed unsafe class NativeMemoryBlock<T> : IDisposable where T : unmanage
     public long ElementCount => _elementCount;
     public nuint ByteLength => _byteLength;
     public bool IsDisposed => Volatile.Read(ref _disposed) != 0;
+    internal bool HasExclusiveRef => Volatile.Read(ref _refCount) == 1 && Volatile.Read(ref _disposed) == 0;
 
     public NativeMemoryBlock(long elementCount, bool clear = true)
     {

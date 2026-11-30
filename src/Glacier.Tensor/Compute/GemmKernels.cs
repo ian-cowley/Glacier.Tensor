@@ -14,9 +14,11 @@ namespace Glacier.Tensor.Compute;
 /// </summary>
 public static unsafe class GemmKernels
 {
-    private const int BLOCK_M = 64;
-    private const int BLOCK_N = 64;
-    private const int BLOCK_K = 64;
+    private const int DefaultBlockM = 64;
+    private const int LargeBlockN = 128;
+    private const int SmallBlockN = 64;
+    private const int LargeBlockK = 128;
+    private const int SmallBlockK = 64;
 
     [ThreadStatic]
     private static float[]? t_packA;
@@ -24,8 +26,44 @@ public static unsafe class GemmKernels
     [ThreadStatic]
     private static float[]? t_packB;
 
-    private static float[] GetPackBufferA() => t_packA ??= new float[BLOCK_M * BLOCK_K];
-    private static float[] GetPackBufferB() => t_packB ??= new float[BLOCK_K * BLOCK_N];
+    private static readonly System.Threading.Tasks.ParallelOptions[] s_parallelOptionsCache = CreateParallelOptionsCache();
+
+    private static System.Threading.Tasks.ParallelOptions[] CreateParallelOptionsCache()
+    {
+        var arr = new System.Threading.Tasks.ParallelOptions[65];
+        for (int i = 1; i < arr.Length; i++)
+        {
+            arr[i] = new System.Threading.Tasks.ParallelOptions { MaxDegreeOfParallelism = i };
+        }
+        return arr;
+    }
+
+    private static System.Threading.Tasks.ParallelOptions GetParallelOptions(int parallelism) =>
+        (uint)parallelism < (uint)s_parallelOptionsCache.Length
+            ? s_parallelOptionsCache[parallelism]
+            : new System.Threading.Tasks.ParallelOptions { MaxDegreeOfParallelism = parallelism };
+
+    private static float[] GetPackBufferA(int minElements)
+    {
+        var buf = t_packA;
+        if (buf == null || buf.Length < minElements)
+        {
+            buf = new float[minElements];
+            t_packA = buf;
+        }
+        return buf;
+    }
+
+    private static float[] GetPackBufferB(int minElements)
+    {
+        var buf = t_packB;
+        if (buf == null || buf.Length < minElements)
+        {
+            buf = new float[minElements];
+            t_packB = buf;
+        }
+        return buf;
+    }
 
     public static void MatMul(Tensor<float> a, Tensor<float> b, Tensor<float> c, int maxDegreeOfParallelism = 0)
         => MatMul(a, b, c, transposeA: false, transposeB: false, maxDegreeOfParallelism);
@@ -87,36 +125,53 @@ public static unsafe class GemmKernels
             int parallelism = TensorConcurrency.GetEffectiveParallelism(maxDegreeOfParallelism);
             long totalOps = (long)M * N * K;
 
-            int numMBlocks = (M + BLOCK_M - 1) / BLOCK_M;
-            int numNBlocks = (N + BLOCK_N - 1) / BLOCK_N;
-            int totalBlocks = numMBlocks * numNBlocks;
+            int blockM = DefaultBlockM;
+            int blockN = (Vector512.IsHardwareAccelerated && N >= 512) ? LargeBlockN : SmallBlockN;
+            int blockK = (K >= 512 && N >= 512) ? LargeBlockK : SmallBlockK;
 
-            // Pack B (always if transposeB, or when B width exceeds cache-friendly row width or multiple M blocks)
-            bool usePackB = transposeB || ldbRaw > BLOCK_N;
+            int numMBlocks = (M + blockM - 1) / blockM;
+            int numNBlocks = (N + blockN - 1) / blockN;
+            bool usePackB = transposeB || ldbRaw > blockN;
+            int packACap = blockM * blockK;
+            int packBCap = blockK * blockN;
 
-            if (parallelism <= 1 || totalOps < 64 * 64 * 64 || totalBlocks <= 1)
+            if (parallelism <= 1 || totalOps < 64 * 64 * 64 || (numMBlocks * numNBlocks) <= 1)
             {
-                float[]? packABuf = transposeA ? GetPackBufferA() : null;
-                float[]? packBBuf = usePackB ? GetPackBufferB() : null;
+                float[]? packABuf = transposeA ? GetPackBufferA(packACap) : null;
+                float[]? packBBuf = usePackB ? GetPackBufferB(packBCap) : null;
 
                 fixed (float* pPackA = packABuf)
                 fixed (float* pPackB = packBBuf)
                 {
-                    for (int m0 = 0; m0 < M; m0 += BLOCK_M)
+                    for (int n0 = 0; n0 < N; n0 += blockN)
                     {
-                        int m_len = Math.Min(BLOCK_M, M - m0);
-                        for (int n0 = 0; n0 < N; n0 += BLOCK_N)
+                        int n_len = Math.Min(blockN, N - n0);
+                        for (int k0 = 0; k0 < K; k0 += blockK)
                         {
-                            int n_len = Math.Min(BLOCK_N, N - n0);
-                            for (int k0 = 0; k0 < K; k0 += BLOCK_K)
+                            int k_len = Math.Min(blockK, K - k0);
+                            float* blockB;
+                            int ldb;
+                            if (usePackB)
                             {
-                                int k_len = Math.Min(BLOCK_K, K - k0);
-                                ExecuteBlock(
-                                    pA, pB, pC,
-                                    ldaRaw, ldbRaw, ldc,
+                                PackBPanel(pB, ldbRaw, pPackB, k0, n0, k_len, n_len, transposeB);
+                                blockB = pPackB;
+                                ldb = n_len;
+                            }
+                            else
+                            {
+                                blockB = pB + (long)k0 * ldbRaw + n0;
+                                ldb = ldbRaw;
+                            }
+
+                            bool accumulateC = k0 > 0;
+                            for (int m0 = 0; m0 < M; m0 += blockM)
+                            {
+                                int m_len = Math.Min(blockM, M - m0);
+                                ExecuteBlockWithPackedB(
+                                    pA, blockB, pC,
+                                    ldaRaw, ldb, ldc,
                                     m0, n0, k0, m_len, n_len, k_len,
-                                    transposeA, transposeB, usePackB,
-                                    pPackA, pPackB);
+                                    transposeA, accumulateC, pPackA);
                             }
                         }
                     }
@@ -124,37 +179,59 @@ public static unsafe class GemmKernels
             }
             else
             {
-                var parallelOptions = new System.Threading.Tasks.ParallelOptions
+                int targetTasks = Math.Min(numMBlocks * numNBlocks, Math.Max(parallelism * 2, numNBlocks));
+                int mSplits = Math.Clamp((targetTasks + numNBlocks - 1) / numNBlocks, 1, numMBlocks);
+                int mBlocksPerSplit = (numMBlocks + mSplits - 1) / mSplits;
+                mSplits = (numMBlocks + mBlocksPerSplit - 1) / mBlocksPerSplit;
+                int totalTasks = numNBlocks * mSplits;
+
+                var parallelOptions = GetParallelOptions(parallelism);
+
+                System.Threading.Tasks.Parallel.For(0, totalTasks, parallelOptions, taskIdx =>
                 {
-                    MaxDegreeOfParallelism = parallelism
-                };
+                    int nBlock = taskIdx / mSplits;
+                    int mSplit = taskIdx % mSplits;
 
-                System.Threading.Tasks.Parallel.For(0, totalBlocks, parallelOptions, blockIdx =>
-                {
-                    int mBlock = blockIdx / numNBlocks;
-                    int nBlock = blockIdx % numNBlocks;
+                    int n0 = nBlock * blockN;
+                    int n_len = Math.Min(blockN, N - n0);
 
-                    int m0 = mBlock * BLOCK_M;
-                    int m_len = Math.Min(BLOCK_M, M - m0);
+                    int mBlockStart = mSplit * mBlocksPerSplit;
+                    int mBlockEnd = Math.Min(numMBlocks, mBlockStart + mBlocksPerSplit);
 
-                    int n0 = nBlock * BLOCK_N;
-                    int n_len = Math.Min(BLOCK_N, N - n0);
-
-                    float[]? packABuf = transposeA ? GetPackBufferA() : null;
-                    float[]? packBBuf = usePackB ? GetPackBufferB() : null;
+                    float[]? packABuf = transposeA ? GetPackBufferA(packACap) : null;
+                    float[]? packBBuf = usePackB ? GetPackBufferB(packBCap) : null;
 
                     fixed (float* pPackA = packABuf)
                     fixed (float* pPackB = packBBuf)
                     {
-                        for (int k0 = 0; k0 < K; k0 += BLOCK_K)
+                        for (int k0 = 0; k0 < K; k0 += blockK)
                         {
-                            int k_len = Math.Min(BLOCK_K, K - k0);
-                            ExecuteBlock(
-                                pA, pB, pC,
-                                ldaRaw, ldbRaw, ldc,
-                                m0, n0, k0, m_len, n_len, k_len,
-                                transposeA, transposeB, usePackB,
-                                pPackA, pPackB);
+                            int k_len = Math.Min(blockK, K - k0);
+                            float* blockB;
+                            int ldb;
+                            if (usePackB)
+                            {
+                                PackBPanel(pB, ldbRaw, pPackB, k0, n0, k_len, n_len, transposeB);
+                                blockB = pPackB;
+                                ldb = n_len;
+                            }
+                            else
+                            {
+                                blockB = pB + (long)k0 * ldbRaw + n0;
+                                ldb = ldbRaw;
+                            }
+
+                            bool accumulateC = k0 > 0;
+                            for (int mb = mBlockStart; mb < mBlockEnd; mb++)
+                            {
+                                int m0 = mb * blockM;
+                                int m_len = Math.Min(blockM, M - m0);
+                                ExecuteBlockWithPackedB(
+                                    pA, blockB, pC,
+                                    ldaRaw, ldb, ldc,
+                                    m0, n0, k0, m_len, n_len, k_len,
+                                    transposeA, accumulateC, pPackA);
+                            }
                         }
                     }
                 });
@@ -174,12 +251,12 @@ public static unsafe class GemmKernels
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static void ExecuteBlock(
+    private static void ExecuteBlockWithPackedB(
         float* pA,
-        float* pB,
+        float* blockB,
         float* pC,
         int ldaRaw,
-        int ldbRaw,
+        int ldb,
         int ldc,
         int m0,
         int n0,
@@ -188,10 +265,8 @@ public static unsafe class GemmKernels
         int n_len,
         int k_len,
         bool transposeA,
-        bool transposeB,
-        bool usePackB,
-        float* pPackA,
-        float* pPackB)
+        bool accumulateC,
+        float* pPackA)
     {
         float* blockA;
         int lda;
@@ -207,26 +282,13 @@ public static unsafe class GemmKernels
             lda = ldaRaw;
         }
 
-        float* blockB;
-        int ldb;
-        if (usePackB)
-        {
-            PackBPanel(pB, ldbRaw, pPackB, k0, n0, k_len, n_len, transposeB);
-            blockB = pPackB;
-            ldb = n_len;
-        }
-        else
-        {
-            blockB = pB + (long)k0 * ldbRaw + n0;
-            ldb = ldbRaw;
-        }
-
         BlockMultiply(
             blockA,
             blockB,
             pC + (long)m0 * ldc + n0,
             lda, ldb, ldc,
-            m_len, n_len, k_len);
+            m_len, n_len, k_len,
+            accumulateC);
     }
 
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
@@ -276,7 +338,8 @@ public static unsafe class GemmKernels
     private static void BlockMultiply(
         float* A, float* B, float* C,
         int lda, int ldb, int ldc,
-        int M, int N, int K)
+        int M, int N, int K,
+        bool accumulateC)
     {
         int m = 0;
 
@@ -285,6 +348,15 @@ public static unsafe class GemmKernels
             for (; m + 8 <= M; m += 8)
             {
                 int n = 0;
+                for (; n + 32 <= N; n += 32)
+                {
+                    MicroKernelGemmAvx512_8x32(
+                        A + (long)m * lda,
+                        B + n,
+                        C + (long)m * ldc + n,
+                        lda, ldb, ldc, K, accumulateC);
+                }
+
                 for (; n + 16 <= N; n += 16)
                 {
                     MicroKernelGemmAvx512_8x16(
@@ -562,6 +634,150 @@ public static unsafe class GemmKernels
             }
             C[(long)r * ldc] += sum;
         }
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    private static void MicroKernelGemmAvx512_8x32(
+        float* A, float* B, float* C,
+        int lda, int ldb, int ldc,
+        int K,
+        bool accumulateC)
+    {
+        Vector512<float> c00, c01, c10, c11, c20, c21, c30, c31;
+        Vector512<float> c40, c41, c50, c51, c60, c61, c70, c71;
+
+        float* c0Ptr = C;
+        float* c1Ptr = c0Ptr + ldc;
+        float* c2Ptr = c1Ptr + ldc;
+        float* c3Ptr = c2Ptr + ldc;
+        float* c4Ptr = c3Ptr + ldc;
+        float* c5Ptr = c4Ptr + ldc;
+        float* c6Ptr = c5Ptr + ldc;
+        float* c7Ptr = c6Ptr + ldc;
+
+        if (accumulateC)
+        {
+            c00 = Vector512.Load(c0Ptr);      c01 = Vector512.Load(c0Ptr + 16);
+            c10 = Vector512.Load(c1Ptr);      c11 = Vector512.Load(c1Ptr + 16);
+            c20 = Vector512.Load(c2Ptr);      c21 = Vector512.Load(c2Ptr + 16);
+            c30 = Vector512.Load(c3Ptr);      c31 = Vector512.Load(c3Ptr + 16);
+            c40 = Vector512.Load(c4Ptr);      c41 = Vector512.Load(c4Ptr + 16);
+            c50 = Vector512.Load(c5Ptr);      c51 = Vector512.Load(c5Ptr + 16);
+            c60 = Vector512.Load(c6Ptr);      c61 = Vector512.Load(c6Ptr + 16);
+            c70 = Vector512.Load(c7Ptr);      c71 = Vector512.Load(c7Ptr + 16);
+        }
+        else
+        {
+            c00 = Vector512<float>.Zero; c01 = Vector512<float>.Zero;
+            c10 = Vector512<float>.Zero; c11 = Vector512<float>.Zero;
+            c20 = Vector512<float>.Zero; c21 = Vector512<float>.Zero;
+            c30 = Vector512<float>.Zero; c31 = Vector512<float>.Zero;
+            c40 = Vector512<float>.Zero; c41 = Vector512<float>.Zero;
+            c50 = Vector512<float>.Zero; c51 = Vector512<float>.Zero;
+            c60 = Vector512<float>.Zero; c61 = Vector512<float>.Zero;
+            c70 = Vector512<float>.Zero; c71 = Vector512<float>.Zero;
+        }
+
+        float* a0 = A;
+        float* a1 = a0 + lda;
+        float* a2 = a1 + lda;
+        float* a3 = a2 + lda;
+        float* a4 = a3 + lda;
+        float* a5 = a4 + lda;
+        float* a6 = a5 + lda;
+        float* a7 = a6 + lda;
+        float* bPtr = B;
+
+        int k = 0;
+        for (; k + 4 <= K; k += 4)
+        {
+            for (int u = 0; u < 4; u++)
+            {
+                Vector512<float> b0 = Vector512.Load(bPtr);
+                Vector512<float> b1 = Vector512.Load(bPtr + 16);
+                bPtr += ldb;
+
+                var va0 = Vector512.Create(a0[k + u]);
+                c00 = Avx512F.FusedMultiplyAdd(va0, b0, c00);
+                c01 = Avx512F.FusedMultiplyAdd(va0, b1, c01);
+
+                var va1 = Vector512.Create(a1[k + u]);
+                c10 = Avx512F.FusedMultiplyAdd(va1, b0, c10);
+                c11 = Avx512F.FusedMultiplyAdd(va1, b1, c11);
+
+                var va2 = Vector512.Create(a2[k + u]);
+                c20 = Avx512F.FusedMultiplyAdd(va2, b0, c20);
+                c21 = Avx512F.FusedMultiplyAdd(va2, b1, c21);
+
+                var va3 = Vector512.Create(a3[k + u]);
+                c30 = Avx512F.FusedMultiplyAdd(va3, b0, c30);
+                c31 = Avx512F.FusedMultiplyAdd(va3, b1, c31);
+
+                var va4 = Vector512.Create(a4[k + u]);
+                c40 = Avx512F.FusedMultiplyAdd(va4, b0, c40);
+                c41 = Avx512F.FusedMultiplyAdd(va4, b1, c41);
+
+                var va5 = Vector512.Create(a5[k + u]);
+                c50 = Avx512F.FusedMultiplyAdd(va5, b0, c50);
+                c51 = Avx512F.FusedMultiplyAdd(va5, b1, c51);
+
+                var va6 = Vector512.Create(a6[k + u]);
+                c60 = Avx512F.FusedMultiplyAdd(va6, b0, c60);
+                c61 = Avx512F.FusedMultiplyAdd(va6, b1, c61);
+
+                var va7 = Vector512.Create(a7[k + u]);
+                c70 = Avx512F.FusedMultiplyAdd(va7, b0, c70);
+                c71 = Avx512F.FusedMultiplyAdd(va7, b1, c71);
+            }
+        }
+
+        for (; k < K; k++)
+        {
+            Vector512<float> b0 = Vector512.Load(bPtr);
+            Vector512<float> b1 = Vector512.Load(bPtr + 16);
+            bPtr += ldb;
+
+            var va0 = Vector512.Create(a0[k]);
+            c00 = Avx512F.FusedMultiplyAdd(va0, b0, c00);
+            c01 = Avx512F.FusedMultiplyAdd(va0, b1, c01);
+
+            var va1 = Vector512.Create(a1[k]);
+            c10 = Avx512F.FusedMultiplyAdd(va1, b0, c10);
+            c11 = Avx512F.FusedMultiplyAdd(va1, b1, c11);
+
+            var va2 = Vector512.Create(a2[k]);
+            c20 = Avx512F.FusedMultiplyAdd(va2, b0, c20);
+            c21 = Avx512F.FusedMultiplyAdd(va2, b1, c21);
+
+            var va3 = Vector512.Create(a3[k]);
+            c30 = Avx512F.FusedMultiplyAdd(va3, b0, c30);
+            c31 = Avx512F.FusedMultiplyAdd(va3, b1, c31);
+
+            var va4 = Vector512.Create(a4[k]);
+            c40 = Avx512F.FusedMultiplyAdd(va4, b0, c40);
+            c41 = Avx512F.FusedMultiplyAdd(va4, b1, c41);
+
+            var va5 = Vector512.Create(a5[k]);
+            c50 = Avx512F.FusedMultiplyAdd(va5, b0, c50);
+            c51 = Avx512F.FusedMultiplyAdd(va5, b1, c51);
+
+            var va6 = Vector512.Create(a6[k]);
+            c60 = Avx512F.FusedMultiplyAdd(va6, b0, c60);
+            c61 = Avx512F.FusedMultiplyAdd(va6, b1, c61);
+
+            var va7 = Vector512.Create(a7[k]);
+            c70 = Avx512F.FusedMultiplyAdd(va7, b0, c70);
+            c71 = Avx512F.FusedMultiplyAdd(va7, b1, c71);
+        }
+
+        Vector512.Store(c00, c0Ptr); Vector512.Store(c01, c0Ptr + 16);
+        Vector512.Store(c10, c1Ptr); Vector512.Store(c11, c1Ptr + 16);
+        Vector512.Store(c20, c2Ptr); Vector512.Store(c21, c2Ptr + 16);
+        Vector512.Store(c30, c3Ptr); Vector512.Store(c31, c3Ptr + 16);
+        Vector512.Store(c40, c4Ptr); Vector512.Store(c41, c4Ptr + 16);
+        Vector512.Store(c50, c5Ptr); Vector512.Store(c51, c5Ptr + 16);
+        Vector512.Store(c60, c6Ptr); Vector512.Store(c61, c6Ptr + 16);
+        Vector512.Store(c70, c7Ptr); Vector512.Store(c71, c7Ptr + 16);
     }
 
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]

@@ -94,18 +94,18 @@ public sealed class LoraLinear : ILayer
         // 1. Base model projection: X * W0 (frozen)
         var baseOut = TensorOps.MatMul(input, _baseWeight);
 
-        // 2. LoRA low-rank branch: (X * A) * B * scaling
+        // 2. LoRA low-rank branch: ((X * A) * scaling) * B (scale rank-R activations instead of full-width output)
         var lowRank = TensorOps.MatMul(input, _adapterA);
-        var deltaOut = TensorOps.MatMul(lowRank, _adapterB);
-        var scaledDelta = TensorOps.Scale(deltaOut, _scaling);
+        var scaledLowRank = TensorOps.Scale(lowRank, _scaling);
+        var deltaOut = TensorOps.MatMul(scaledLowRank, _adapterB);
 
-        // 3. Combined output: Y = baseOut + scaledDelta
-        var output = TensorOps.Add(baseOut, scaledDelta);
+        // 3. Combined output: Y = baseOut + deltaOut
+        var output = TensorOps.Add(baseOut, deltaOut);
 
         if (AutogradTape.Current == null)
         {
-            scaledDelta.Dispose();
             deltaOut.Dispose();
+            scaledLowRank.Dispose();
             lowRank.Dispose();
             baseOut.Dispose();
         }

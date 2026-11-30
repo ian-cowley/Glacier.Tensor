@@ -27,50 +27,45 @@ public static unsafe class LossFunctions
 
         using var pContig = (predictions.IsContiguous && predictions.ElementOffset == 0) ? null : predictions.Contiguous();
         using var tContig = (targets.IsContiguous && targets.ElementOffset == 0) ? null : targets.Contiguous();
-        var pSpan = (pContig ?? predictions).AsSpan();
-        var tSpan = (tContig ?? targets).AsSpan();
+        var pSrc = pContig ?? predictions;
+        var tSrc = tContig ?? targets;
+        float* pp = pSrc.DataPointer;
+        float* pt = tSrc.DataPointer;
 
         double totalLoss = 0.0;
-        int i = 0;
-        if (Vector512.IsHardwareAccelerated)
+        const int ParallelMseThreshold = 65536;
+        if (n >= ParallelMseThreshold)
         {
-            var accLo = Vector512<double>.Zero;
-            var accHi = Vector512<double>.Zero;
-            int step = Vector512<float>.Count;
-            fixed (float* pp = pSpan, pt = tSpan)
+            int workers = Math.Clamp(Environment.ProcessorCount, 2, 16);
+            int chunk = (n + workers - 1) / workers;
+            double[] partials = ArrayPool<double>.Shared.Rent(workers);
+            try
             {
-                for (; i + step <= n; i += step)
+                System.Threading.Tasks.Parallel.For(0, workers, w =>
                 {
-                    var d = Vector512.Load(pp + i) - Vector512.Load(pt + i);
-                    var (lo, hi) = Vector512.Widen(d * d);
-                    accLo += lo;
-                    accHi += hi;
-                }
-            }
-            totalLoss += Vector512.Sum(accLo + accHi);
-        }
-        else if (Vector256.IsHardwareAccelerated)
-        {
-            var accLo = Vector256<double>.Zero;
-            var accHi = Vector256<double>.Zero;
-            int step = Vector256<float>.Count;
-            fixed (float* pp = pSpan, pt = tSpan)
-            {
-                for (; i + step <= n; i += step)
-                {
-                    var d = Vector256.Load(pp + i) - Vector256.Load(pt + i);
-                    var (lo, hi) = Vector256.Widen(d * d);
-                    accLo += lo;
-                    accHi += hi;
-                }
-            }
-            totalLoss += Vector256.Sum(accLo + accHi);
-        }
+                    int start = w * chunk;
+                    if (start >= n)
+                    {
+                        partials[w] = 0.0;
+                        return;
+                    }
+                    int len = Math.Min(chunk, n - start);
+                    partials[w] = SumSquaredErrorChunk(pp + start, pt + start, len);
+                });
 
-        for (; i < n; i++)
+                for (int w = 0; w < workers; w++)
+                {
+                    totalLoss += partials[w];
+                }
+            }
+            finally
+            {
+                ArrayPool<double>.Shared.Return(partials);
+            }
+        }
+        else
         {
-            double d = (double)pSpan[i] - tSpan[i];
-            totalLoss += d * d;
+            totalLoss = SumSquaredErrorChunk(pp, pt, n);
         }
 
         float meanLoss = (float)(totalLoss / n);
@@ -84,6 +79,48 @@ public static unsafe class LossFunctions
         }
 
         return (meanLoss, lossTensor);
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    private static double SumSquaredErrorChunk(float* pp, float* pt, int n)
+    {
+        double totalLoss = 0.0;
+        int i = 0;
+        if (Vector512.IsHardwareAccelerated)
+        {
+            var accLo = Vector512<double>.Zero;
+            var accHi = Vector512<double>.Zero;
+            int step = Vector512<float>.Count;
+            for (; i + step <= n; i += step)
+            {
+                var d = Vector512.Load(pp + i) - Vector512.Load(pt + i);
+                var (lo, hi) = Vector512.Widen(d * d);
+                accLo += lo;
+                accHi += hi;
+            }
+            totalLoss += Vector512.Sum(accLo + accHi);
+        }
+        else if (Vector256.IsHardwareAccelerated)
+        {
+            var accLo = Vector256<double>.Zero;
+            var accHi = Vector256<double>.Zero;
+            int step = Vector256<float>.Count;
+            for (; i + step <= n; i += step)
+            {
+                var d = Vector256.Load(pp + i) - Vector256.Load(pt + i);
+                var (lo, hi) = Vector256.Widen(d * d);
+                accLo += lo;
+                accHi += hi;
+            }
+            totalLoss += Vector256.Sum(accLo + accHi);
+        }
+
+        for (; i < n; i++)
+        {
+            double d = (double)pp[i] - pt[i];
+            totalLoss += d * d;
+        }
+        return totalLoss;
     }
 
     internal static void ComputeMSEGradient(
@@ -109,6 +146,33 @@ public static unsafe class LossFunctions
         float* pg = gDst.DataPointer;
 
         float scale = (2.0f * dLoss) / n;
+        const int ParallelMseThreshold = 65536;
+        if (n >= ParallelMseThreshold)
+        {
+            int workers = Math.Clamp(Environment.ProcessorCount, 2, 16);
+            int chunk = (n + workers - 1) / workers;
+            System.Threading.Tasks.Parallel.For(0, workers, w =>
+            {
+                int start = w * chunk;
+                if (start >= n) return;
+                int len = Math.Min(chunk, n - start);
+                ComputeMSEGradientChunk(pp + start, pt + start, pg + start, len, scale, accumulate);
+            });
+        }
+        else
+        {
+            ComputeMSEGradientChunk(pp, pt, pg, n, scale, accumulate);
+        }
+
+        if (gContig != null)
+        {
+            Tensor<float>.CopyElements(gContig, gradOutput);
+        }
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    private static void ComputeMSEGradientChunk(float* pp, float* pt, float* pg, int n, float scale, bool accumulate)
+    {
         int i = 0;
 
         if (Vector512.IsHardwareAccelerated)
@@ -138,11 +202,6 @@ public static unsafe class LossFunctions
         {
             float grad = scale * (pp[i] - pt[i]);
             pg[i] = accumulate ? pg[i] + grad : grad;
-        }
-
-        if (gContig != null)
-        {
-            Tensor<float>.CopyElements(gContig, gradOutput);
         }
     }
 

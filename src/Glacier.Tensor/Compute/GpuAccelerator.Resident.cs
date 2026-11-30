@@ -95,27 +95,11 @@ public static unsafe partial class GpuAccelerator
 
         try
         {
-            void** kParams = stackalloc void*[6];
-            kParams[0] = &devA;
-            kParams[1] = &devB;
-            kParams[2] = &devC;
-            kParams[3] = &m;
-            kParams[4] = &n;
-            kParams[5] = &k;
+            if (!DispatchNvidiaGemmDevice(actualStream, transposeA: false, transposeB: false, devA, devB, devC, m, n, k))
+            {
+                return false;
+            }
 
-            uint gX = (uint)((n + 63) / 64);
-            uint gY = (uint)((m + 63) / 64);
-
-            int lRes = CuDriver.LaunchKernel(
-                s_cuGemmFn,
-                gX, gY, 1,
-                16, 16, 1,
-                0, actualStream,
-                (IntPtr)kParams,
-                IntPtr.Zero
-            );
-
-            if (lRes != 0) return false;
             if (stream == IntPtr.Zero)
             {
                 CuDriver.Check(CuDriver.StreamSynchronize(actualStream), "cuStreamSynchronize");
