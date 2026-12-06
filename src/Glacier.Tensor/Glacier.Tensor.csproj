@@ -12,8 +12,8 @@
 
     <!-- NuGet Package Properties -->
     <PackageId>Glacier.Tensor</PackageId>
-    <Version>1.1.3</Version>
-    <PackageReleaseNotes>v1.1.3: VulkanGEMM compatibility fix, streamlined CI, and Compute 1.1.2 / Gpu 1.2.2 / Polaris 1.2.6 alignment.</PackageReleaseNotes>
+    <Version>1.1.4</Version>
+    <PackageReleaseNotes>v1.1.4: Aligned Glacier.Gpu 1.3.0 and Glacier.Polaris 1.2.7 dependencies.</PackageReleaseNotes>
     <Authors>Ian Cowley</Authors>
     <Company>Glacier High-Performance Ecosystem</Company>
     <Description>Pure C# N-dimensional strided tensor engine and zero-allocation autograd framework for .NET 10. Native alternative to TensorFlow and PyTorch with cache-blocked AVX-512 GEMM, Glacier.Compute distributed ring AllReduce (NCCL alternative), and Polaris DataFrame zero-copy ingestion.</Description>
