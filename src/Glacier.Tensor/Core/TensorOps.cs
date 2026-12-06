@@ -157,6 +157,47 @@ public static class TensorOps
         return c;
     }
 
+    public static Tensor<float> SiLU(Tensor<float> a)
+    {
+        var c = new Tensor<float>(a.Shape);
+        ElementwiseKernels.SiLU(a, c);
+
+        c.RequiresGrad = a.RequiresGrad;
+        if (c.RequiresGrad)
+        {
+            AutogradTape.Current?.Record(new TapeEntry(AutogradOp.SiLU, c, a));
+        }
+        return c;
+    }
+
+    public static Tensor<float> Dropout(Tensor<float> a, float dropProbability, bool training = true, Random? rng = null)
+    {
+        ArgumentNullException.ThrowIfNull(a);
+        if (dropProbability < 0.0f || dropProbability >= 1.0f || !float.IsFinite(dropProbability))
+            throw new ArgumentOutOfRangeException(nameof(dropProbability), "Drop probability must be in [0, 1).");
+
+        if (!training || dropProbability == 0.0f)
+        {
+            return Scale(a, 1.0f);
+        }
+
+        var c = new Tensor<float>(a.Shape);
+        var mask = new Tensor<float>(a.Shape);
+        ElementwiseKernels.Dropout(a, mask, c, dropProbability, rng);
+
+        c.RequiresGrad = a.RequiresGrad;
+        if (c.RequiresGrad && AutogradTape.Current is { IsExecutingBackward: false } tape)
+        {
+            tape.TrackOwned(mask);
+            tape.Record(new TapeEntry(AutogradOp.Dropout, c, a, mask, dropProbability));
+        }
+        else
+        {
+            mask.Dispose();
+        }
+        return c;
+    }
+
     public static Tensor<float> RMSNorm(Tensor<float> a, Tensor<float>? weight = null, float eps = 1e-5f)
     {
         var c = new Tensor<float>(a.Shape);

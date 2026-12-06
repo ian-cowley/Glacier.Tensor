@@ -24,7 +24,10 @@ public enum AutogradOp : int
     MSELoss = 17,
     BinaryCrossEntropyLoss = 18,
     CategoricalCrossEntropyLoss = 19,
-    BrierScoreLoss = 20
+    BrierScoreLoss = 20,
+    SiLU = 21,
+    Dropout = 22,
+    BinaryCrossEntropyWithLogitsLoss = 23
 }
 
 /// <summary>

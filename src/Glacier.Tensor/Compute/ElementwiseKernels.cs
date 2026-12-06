@@ -550,6 +550,132 @@ public static unsafe class ElementwiseKernels
         }
     }
 
+    public static void SiLU(Tensor<float> input, Tensor<float> output)
+    {
+        ArgumentNullException.ThrowIfNull(input);
+        ArgumentNullException.ThrowIfNull(output);
+        if (input.ElementCount != output.ElementCount)
+            throw new ArgumentException("Tensor element counts must match.");
+
+        using var inOwned = (input.IsContiguous && input.ElementOffset == 0) ? null : input.Contiguous();
+        using var outOwned = (output.IsContiguous && output.ElementOffset == 0) ? null : new Tensor<float>(output.Shape);
+        var inC = inOwned ?? input;
+        var outC = outOwned ?? output;
+
+        int n = checked((int)inC.ElementCount);
+        float* pIn = inC.DataPointer;
+        float* pOut = outC.DataPointer;
+
+        if (n >= ParallelActivationThreshold)
+        {
+            ParallelChunked(n, (start, len) => SiluChunk(pIn + start, pOut + start, len));
+        }
+        else
+        {
+            SiluChunk(pIn, pOut, n);
+        }
+
+        if (outOwned != null)
+        {
+            Tensor<float>.CopyElements(outOwned, output);
+        }
+    }
+
+    public static void SiLUBackward(Tensor<float> gradOutput, Tensor<float> input, Tensor<float> gradInput)
+    {
+        ArgumentNullException.ThrowIfNull(gradOutput);
+        ArgumentNullException.ThrowIfNull(input);
+        ArgumentNullException.ThrowIfNull(gradInput);
+        if (gradOutput.ElementCount != input.ElementCount || input.ElementCount != gradInput.ElementCount)
+            throw new ArgumentException("Tensor element counts must match.");
+
+        using var goOwned = (gradOutput.IsContiguous && gradOutput.ElementOffset == 0) ? null : gradOutput.Contiguous();
+        using var inOwned = (input.IsContiguous && input.ElementOffset == 0) ? null : input.Contiguous();
+        using var giOwned = (gradInput.IsContiguous && gradInput.ElementOffset == 0) ? null : new Tensor<float>(gradInput.Shape);
+        var goC = goOwned ?? gradOutput;
+        var inC = inOwned ?? input;
+        var giC = giOwned ?? gradInput;
+
+        int n = checked((int)goC.ElementCount);
+        float* pGo = goC.DataPointer;
+        float* pIn = inC.DataPointer;
+        float* pGi = giC.DataPointer;
+
+        if (n >= ParallelActivationThreshold)
+        {
+            ParallelChunked(n, (start, len) => SiluBackwardChunk(pGo + start, pIn + start, pGi + start, len));
+        }
+        else
+        {
+            SiluBackwardChunk(pGo, pIn, pGi, n);
+        }
+
+        if (giOwned != null)
+        {
+            Tensor<float>.CopyElements(giOwned, gradInput);
+        }
+    }
+
+    public static void Dropout(Tensor<float> input, Tensor<float> mask, Tensor<float> output, float dropProbability, Random? rng = null)
+    {
+        ArgumentNullException.ThrowIfNull(input);
+        ArgumentNullException.ThrowIfNull(mask);
+        ArgumentNullException.ThrowIfNull(output);
+        if (dropProbability < 0.0f || dropProbability >= 1.0f || !float.IsFinite(dropProbability))
+            throw new ArgumentOutOfRangeException(nameof(dropProbability), "Drop probability must be in [0, 1).");
+        if (input.ElementCount != mask.ElementCount || input.ElementCount != output.ElementCount)
+            throw new ArgumentException("Tensor element counts must match for Dropout.");
+
+        int n = checked((int)input.ElementCount);
+        if (n == 0)
+        {
+            return;
+        }
+
+        if (dropProbability == 0.0f)
+        {
+            mask.Fill(1.0f);
+            Scale(input, 1.0f, output);
+            return;
+        }
+
+        using var inOwned = (input.IsContiguous && input.ElementOffset == 0) ? null : input.Contiguous();
+        using var mOwned = (mask.IsContiguous && mask.ElementOffset == 0) ? null : new Tensor<float>(mask.Shape);
+        using var outOwned = (output.IsContiguous && output.ElementOffset == 0) ? null : new Tensor<float>(output.Shape);
+        var inC = inOwned ?? input;
+        var mC = mOwned ?? mask;
+        var outC = outOwned ?? output;
+
+        float* pIn = inC.DataPointer;
+        float* pM = mC.DataPointer;
+        float* pOut = outC.DataPointer;
+        float scale = 1.0f / (1.0f - dropProbability);
+        Random random = rng ?? Random.Shared;
+
+        for (int i = 0; i < n; i++)
+        {
+            if (random.NextSingle() >= dropProbability)
+            {
+                pM[i] = scale;
+                pOut[i] = pIn[i] * scale;
+            }
+            else
+            {
+                pM[i] = 0.0f;
+                pOut[i] = 0.0f;
+            }
+        }
+
+        if (mOwned != null)
+        {
+            Tensor<float>.CopyElements(mOwned, mask);
+        }
+        if (outOwned != null)
+        {
+            Tensor<float>.CopyElements(outOwned, output);
+        }
+    }
+
     public static void RMSNorm(Tensor<float> input, Tensor<float>? weight, Tensor<float> output, float eps = 1e-5f)
     {
         ArgumentNullException.ThrowIfNull(input);
@@ -1808,5 +1934,129 @@ public static unsafe class ElementwiseKernels
         }
 
         return total;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    private static void SiluChunk(float* src, float* dst, int n)
+    {
+        int i = 0;
+        if (Vector512.IsHardwareAccelerated)
+        {
+            var vZero = Vector512<float>.Zero;
+            var vOne = Vector512.Create(1.0f);
+            int step = Vector512<float>.Count;
+            for (; i + step <= n; i += step)
+            {
+                var x = Vector512.Load(src + i);
+                var negAbsX = Vector512.Negate(Vector512.Abs(x));
+                var e = SimdMath.FastExpNonPositiveAvx512(negAbsX);
+                var num = Vector512.ConditionalSelect(Vector512.GreaterThanOrEqual(x, vZero), vOne, e);
+                var sig = num / (vOne + e);
+                Vector512.Store(x * sig, dst + i);
+            }
+        }
+        else if (Vector256.IsHardwareAccelerated)
+        {
+            var vZero = Vector256<float>.Zero;
+            var vOne = Vector256.Create(1.0f);
+            int step = Vector256<float>.Count;
+            for (; i + step <= n; i += step)
+            {
+                var x = Vector256.Load(src + i);
+                var negAbsX = Vector256.Negate(Vector256.Abs(x));
+                var e = SimdMath.FastExpNonPositiveAvx2(negAbsX);
+                var num = Vector256.ConditionalSelect(Vector256.GreaterThanOrEqual(x, vZero), vOne, e);
+                var sig = num / (vOne + e);
+                Vector256.Store(x * sig, dst + i);
+            }
+        }
+
+        if (Vector128.IsHardwareAccelerated)
+        {
+            var vZero = Vector128<float>.Zero;
+            var vOne = Vector128.Create(1.0f);
+            int step = Vector128<float>.Count;
+            for (; i + step <= n; i += step)
+            {
+                var x = Vector128.Load(src + i);
+                var negAbsX = Vector128.Negate(Vector128.Abs(x));
+                var e = SimdMath.FastExpNonPositiveAdvSimd(negAbsX);
+                var num = Vector128.ConditionalSelect(Vector128.GreaterThanOrEqual(x, vZero), vOne, e);
+                var sig = num / (vOne + e);
+                Vector128.Store(x * sig, dst + i);
+            }
+        }
+
+        for (; i < n; i++)
+        {
+            float x = src[i];
+            float e = SimdMath.FastExpNonPositiveScalar(-MathF.Abs(x));
+            float sig = (x >= 0.0f ? 1.0f : e) / (1.0f + e);
+            dst[i] = x * sig;
+        }
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    private static void SiluBackwardChunk(float* go, float* inp, float* gi, int n)
+    {
+        int i = 0;
+        if (Vector512.IsHardwareAccelerated)
+        {
+            var vZero = Vector512<float>.Zero;
+            var vOne = Vector512.Create(1.0f);
+            int step = Vector512<float>.Count;
+            for (; i + step <= n; i += step)
+            {
+                var x = Vector512.Load(inp + i);
+                var negAbsX = Vector512.Negate(Vector512.Abs(x));
+                var e = SimdMath.FastExpNonPositiveAvx512(negAbsX);
+                var num = Vector512.ConditionalSelect(Vector512.GreaterThanOrEqual(x, vZero), vOne, e);
+                var sig = num / (vOne + e);
+                var dSilu = sig * (vOne + x * (vOne - sig));
+                Vector512.Store(Vector512.Load(go + i) * dSilu, gi + i);
+            }
+        }
+        else if (Vector256.IsHardwareAccelerated)
+        {
+            var vZero = Vector256<float>.Zero;
+            var vOne = Vector256.Create(1.0f);
+            int step = Vector256<float>.Count;
+            for (; i + step <= n; i += step)
+            {
+                var x = Vector256.Load(inp + i);
+                var negAbsX = Vector256.Negate(Vector256.Abs(x));
+                var e = SimdMath.FastExpNonPositiveAvx2(negAbsX);
+                var num = Vector256.ConditionalSelect(Vector256.GreaterThanOrEqual(x, vZero), vOne, e);
+                var sig = num / (vOne + e);
+                var dSilu = sig * (vOne + x * (vOne - sig));
+                Vector256.Store(Vector256.Load(go + i) * dSilu, gi + i);
+            }
+        }
+
+        if (Vector128.IsHardwareAccelerated)
+        {
+            var vZero = Vector128<float>.Zero;
+            var vOne = Vector128.Create(1.0f);
+            int step = Vector128<float>.Count;
+            for (; i + step <= n; i += step)
+            {
+                var x = Vector128.Load(inp + i);
+                var negAbsX = Vector128.Negate(Vector128.Abs(x));
+                var e = SimdMath.FastExpNonPositiveAdvSimd(negAbsX);
+                var num = Vector128.ConditionalSelect(Vector128.GreaterThanOrEqual(x, vZero), vOne, e);
+                var sig = num / (vOne + e);
+                var dSilu = sig * (vOne + x * (vOne - sig));
+                Vector128.Store(Vector128.Load(go + i) * dSilu, gi + i);
+            }
+        }
+
+        for (; i < n; i++)
+        {
+            float x = inp[i];
+            float e = SimdMath.FastExpNonPositiveScalar(-MathF.Abs(x));
+            float sig = (x >= 0.0f ? 1.0f : e) / (1.0f + e);
+            float dSilu = sig * (1.0f + x * (1.0f - sig));
+            gi[i] = go[i] * dSilu;
+        }
     }
 }

@@ -1,5 +1,11 @@
 # Changelog
 
+## v1.2.0
+
+- **Activations, Regularization & Autograd Ownership:** Added `TensorOps.SiLU` (forward and backward SIMD kernels via `SiLUBackward`) and inverted `TensorOps.Dropout` with `AutogradTape.TrackOwned` mask lifetime management.
+- **Numerically Stable Binary Loss:** Added `LossFunctions.BinaryCrossEntropyWithLogits` with log-sum-exp stability and backward gradient support (`ComputeBinaryCrossEntropyWithLogitsGradient`).
+- **Optimizer Utilities:** Added `OptimizerUtilities.ClipGradNorm` (global L2 gradient norm clipping across contiguous and non-contiguous gradients) and `OptimizerUtilities.CosineAnnealingLr`.
+
 ## v1.1.4
 
 - Aligned `Glacier.Gpu` (`1.3.0`) and `Glacier.Polaris` (`1.2.7`) package dependencies.

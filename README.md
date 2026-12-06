@@ -57,10 +57,10 @@ for (int epoch = 0; epoch < 25; epoch++)
 
 | Capability | Description | Key Types |
 | :--- | :--- | :--- |
-| **Strided Tensors & Views** | Up to 8D unmanaged buffers (`Shape8`, `Strides8`) with reference-counted slices, reshapes, and transposes | `Tensor<T>`, `NativeMemoryBlock<T>`, `Shape8`, `Strides8`, `TensorOps` |
-| **Reverse-Mode Autograd** | Scoped `[ThreadStatic]` tape stack supporting nested inner tapes and reusable scratch workspaces | `AutogradTape`, `TapeEntry`, `AutogradOp`, `AutogradScratchWorkspace` |
-| **Layers, LoRA & Optimizers** | Prebuilt dense, normalization, and low-rank adapter layers with AdamW and SGD optimizers | `Linear`, `LoraLinear`, `LayerNorm`, `Sequential`, `AdamW`, `SGD` |
-| **Losses & Fused Cross-Entropy** | Mean squared error, BCE, cross-entropy, categorical cross-entropy, Brier/ECE, and tiled LM-head cross-entropy | `LossFunctions`, `FusedCrossEntropyLoss` |
+| **Strided Tensors & Views** | Up to 8D unmanaged buffers (`Shape8`, `Strides8`) with reference-counted slices, reshapes, transposes, and `SiLU`/`Dropout` ops | `Tensor<T>`, `NativeMemoryBlock<T>`, `Shape8`, `Strides8`, `TensorOps` |
+| **Reverse-Mode Autograd** | Scoped `[ThreadStatic]` tape stack supporting nested inner tapes, owned mask tracking, and reusable scratch workspaces | `AutogradTape`, `TapeEntry`, `AutogradOp`, `AutogradScratchWorkspace` |
+| **Layers, LoRA & Optimizers** | Prebuilt dense, normalization, and low-rank adapter layers with AdamW, SGD, gradient clipping, and cosine annealing | `Linear`, `LoraLinear`, `LayerNorm`, `Sequential`, `AdamW`, `SGD`, `OptimizerUtilities` |
+| **Losses & Fused Cross-Entropy** | Mean squared error, BCE, BCE-with-logits, cross-entropy, categorical cross-entropy, Brier/ECE, and tiled LM-head cross-entropy | `LossFunctions`, `FusedCrossEntropyLoss` |
 | **CPU & GPU Matrix Kernels** | AVX-512 / AVX2 / AdvSimd blocked GEMM plus CUDA, cuBLAS, Tensor Core WMMA, Direct3D 12, and Vulkan compute | `GemmKernels`, `GpuAccelerator`, `DeviceResidentTensor<T>`, `GpuTarget` |
 | **Ecosystem Interop** | Zero-copy/direct conversion with `Glacier.Polaris` data frames and `Glacier.Compute` ring AllReduce | `PolarisExtensions`, `GlacierDistributedTensorExtensions` |
 

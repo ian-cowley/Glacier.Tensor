@@ -289,6 +289,79 @@ public static unsafe class LossFunctions
         }
     }
 
+    public static (float lossValue, Tensor<float> lossTensor) BinaryCrossEntropyWithLogits(Tensor<float> logits, Tensor<float> targets)
+    {
+        ArgumentNullException.ThrowIfNull(logits);
+        ArgumentNullException.ThrowIfNull(targets);
+        if (logits.ElementCount != targets.ElementCount)
+            throw new ArgumentException("Logits and target shapes must match.");
+
+        int n = checked((int)logits.ElementCount);
+        if (n == 0)
+            throw new ArgumentException("Loss requires at least one element.");
+
+        using var lContig = (logits.IsContiguous && logits.ElementOffset == 0) ? null : logits.Contiguous();
+        using var tContig = (targets.IsContiguous && targets.ElementOffset == 0) ? null : targets.Contiguous();
+        var lSpan = (lContig ?? logits).AsSpan();
+        var tSpan = (tContig ?? targets).AsSpan();
+
+        double totalLoss = 0.0;
+        for (int i = 0; i < n; i++)
+        {
+            double z = lSpan[i];
+            double y = tSpan[i];
+            double absZ = Math.Abs(z);
+            totalLoss += Math.Max(z, 0.0) - z * y + Log1p(Math.Exp(-absZ));
+        }
+
+        float meanLoss = (float)(totalLoss / n);
+        var lossTensor = new Tensor<float>(1);
+        lossTensor.AsSpan()[0] = meanLoss;
+        lossTensor.RequiresGrad = logits.RequiresGrad;
+
+        if (AutogradTape.Current is { IsExecutingBackward: false } tape && lossTensor.RequiresGrad)
+        {
+            tape.Record(new TapeEntry(AutogradOp.BinaryCrossEntropyWithLogitsLoss, lossTensor, logits, targets));
+        }
+
+        return (meanLoss, lossTensor);
+    }
+
+    internal static void ComputeBinaryCrossEntropyWithLogitsGradient(
+        Tensor<float> logits,
+        Tensor<float> targets,
+        Tensor<float> gradOutput,
+        float dLoss,
+        bool accumulate = false)
+    {
+        int n = checked((int)logits.ElementCount);
+        using var lContig = (logits.IsContiguous && logits.ElementOffset == 0) ? null : logits.Contiguous();
+        using var tContig = (targets.IsContiguous && targets.ElementOffset == 0) ? null : targets.Contiguous();
+        using var gContig = (gradOutput.IsContiguous && gradOutput.ElementOffset == 0)
+            ? null
+            : (accumulate ? gradOutput.Contiguous() : new Tensor<float>(gradOutput.Shape));
+
+        var lSpan = (lContig ?? logits).AsSpan();
+        var tSpan = (tContig ?? targets).AsSpan();
+        var gSpan = (gContig ?? gradOutput).AsSpan();
+
+        double scale = (double)dLoss / n;
+        for (int i = 0; i < n; i++)
+        {
+            double z = lSpan[i];
+            double y = tSpan[i];
+            double e = Math.Exp(-Math.Abs(z));
+            double sig = (z >= 0.0 ? 1.0 : e) / (1.0 + e);
+            float grad = (float)(scale * (sig - y));
+            gSpan[i] = accumulate ? gSpan[i] + grad : grad;
+        }
+
+        if (gContig != null)
+        {
+            Tensor<float>.CopyElements(gContig, gradOutput);
+        }
+    }
+
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static double Log1p(double x) => FusedCrossEntropyLoss.Log1p(x);
 

@@ -23,6 +23,7 @@ public sealed class AutogradTape : IDisposable
     internal bool IsExecutingBackward { get; private set; }
 
     private readonly List<TapeEntry> _entries = new(256);
+    private readonly List<Tensor<float>> _ownedIntermediates = new(32);
     private readonly AutogradScratchArena _scratchArena = new();
     private readonly HashSet<Tensor<float>> _intermediateOutputs = new(ReferenceEqualityComparer.Instance);
     private readonly Dictionary<Tensor<float>, Tensor<float>> _passGrads = new(ReferenceEqualityComparer.Instance);
@@ -31,6 +32,23 @@ public sealed class AutogradTape : IDisposable
     public AutogradTape()
     {
         (t_tapeStack ??= new Stack<AutogradTape>(4)).Push(this);
+    }
+
+    internal void TrackOwned(Tensor<float> tensor)
+    {
+        if (!_disposed)
+        {
+            _ownedIntermediates.Add(tensor);
+        }
+    }
+
+    private void ReleaseOwnedIntermediates()
+    {
+        for (int i = 0; i < _ownedIntermediates.Count; i++)
+        {
+            _ownedIntermediates[i].Dispose();
+        }
+        _ownedIntermediates.Clear();
     }
 
     public void Watch(Tensor<float> tensor)
@@ -255,6 +273,28 @@ public sealed class AutogradTape : IDisposable
                         break;
                     }
 
+                    case AutogradOp.SiLU:
+                    {
+                        if (entry.Input0?.RequiresGrad == true)
+                        {
+                            using var dx = RentTemp(prevBackward, _scratchArena, entry.Input0.Shape);
+                            ElementwiseKernels.SiLUBackward(dY, entry.Input0, dx);
+                            AccumulateTarget(entry.Input0, dx, prevBackward, _scratchArena, intermediateOutputs, passGrads, seedTarget);
+                        }
+                        break;
+                    }
+
+                    case AutogradOp.Dropout:
+                    {
+                        if (entry.Input0?.RequiresGrad == true && entry.Input1 != null)
+                        {
+                            using var dx = RentTemp(prevBackward, _scratchArena, entry.Input0.Shape);
+                            ElementwiseKernels.Multiply(dY, entry.Input1, dx);
+                            AccumulateTarget(entry.Input0, dx, prevBackward, _scratchArena, intermediateOutputs, passGrads, seedTarget);
+                        }
+                        break;
+                    }
+
                     case AutogradOp.Softmax:
                     {
                         if (entry.Input0?.RequiresGrad == true)
@@ -452,6 +492,20 @@ public sealed class AutogradTape : IDisposable
                         }
                         break;
                     }
+
+                    case AutogradOp.BinaryCrossEntropyWithLogitsLoss:
+                    {
+                        var logits = entry.Input0;
+                        var targets = entry.Input1;
+                        if (logits?.RequiresGrad == true && targets != null)
+                        {
+                            float dLoss = GetScalar(dY);
+                            using var dLogits = RentTemp(prevBackward, _scratchArena, logits.Shape);
+                            Losses.LossFunctions.ComputeBinaryCrossEntropyWithLogitsGradient(logits, targets, dLogits, dLoss);
+                            AccumulateTarget(logits, dLogits, prevBackward, _scratchArena, intermediateOutputs, passGrads, seedTarget);
+                        }
+                        break;
+                    }
                 }
             }
         }
@@ -469,6 +523,7 @@ public sealed class AutogradTape : IDisposable
         if (!retainGraph)
         {
             _entries.Clear();
+            ReleaseOwnedIntermediates();
         }
     }
 
@@ -516,7 +571,8 @@ public sealed class AutogradTape : IDisposable
             or AutogradOp.BinaryCrossEntropyLoss
             or AutogradOp.CrossEntropyLoss
             or AutogradOp.CategoricalCrossEntropyLoss
-            or AutogradOp.BrierScoreLoss;
+            or AutogradOp.BrierScoreLoss
+            or AutogradOp.BinaryCrossEntropyWithLogitsLoss;
 
     private static float GetScalar(Tensor<float> scalarTensor)
     {
@@ -767,6 +823,7 @@ public sealed class AutogradTape : IDisposable
     public void Reset()
     {
         _entries.Clear();
+        ReleaseOwnedIntermediates();
     }
 
     public void Dispose()
@@ -775,6 +832,7 @@ public sealed class AutogradTape : IDisposable
         {
             _disposed = true;
             _entries.Clear();
+            ReleaseOwnedIntermediates();
             _scratchArena.Dispose();
             if (t_tapeStack is { Count: > 0 } stack)
             {
