@@ -60,7 +60,7 @@ for (int epoch = 0; epoch < 25; epoch++)
 | **Strided Tensors & Views** | Up to 8D unmanaged buffers (`Shape8`, `Strides8`) with reference-counted slices, reshapes, transposes, and `SiLU`/`Dropout` ops | `Tensor<T>`, `NativeMemoryBlock<T>`, `Shape8`, `Strides8`, `TensorOps` |
 | **Reverse-Mode Autograd** | Scoped `[ThreadStatic]` tape stack supporting nested inner tapes, owned mask tracking, and reusable scratch workspaces | `AutogradTape`, `TapeEntry`, `AutogradOp`, `AutogradScratchWorkspace` |
 | **Layers, LoRA & Optimizers** | Prebuilt dense, normalization, and low-rank adapter layers with AdamW, SGD, gradient clipping, and cosine annealing | `Linear`, `LoraLinear`, `LayerNorm`, `Sequential`, `AdamW`, `SGD`, `OptimizerUtilities` |
-| **Losses & Fused Cross-Entropy** | Mean squared error, BCE, BCE-with-logits, cross-entropy, categorical cross-entropy, Brier/ECE, and tiled LM-head cross-entropy | `LossFunctions`, `FusedCrossEntropyLoss` |
+| **Losses & Fused Cross-Entropy** | Mean squared error, BCE, `BinaryCrossEntropyWithLogits`, cross-entropy, categorical cross-entropy, Brier/ECE, and tiled LM-head cross-entropy | `LossFunctions`, `FusedCrossEntropyLoss` |
 | **CPU & GPU Matrix Kernels** | AVX-512 / AVX2 / AdvSimd blocked GEMM plus CUDA, cuBLAS, Tensor Core WMMA, Direct3D 12, and Vulkan compute | `GemmKernels`, `GpuAccelerator`, `DeviceResidentTensor<T>`, `GpuTarget` |
 | **Ecosystem Interop** | Zero-copy/direct conversion with `Glacier.Polaris` data frames and `Glacier.Compute` ring AllReduce | `PolarisExtensions`, `GlacierDistributedTensorExtensions` |
 
@@ -76,12 +76,14 @@ Measured with `dotnet run --project benchmarks/Glacier.Tensor.Benchmarks/Glacier
 
 | Benchmark | Backend | Latency | Throughput |
 | :--- | :--- | ---: | ---: |
-| **GEMM `1024 x 1024` FP32** | CPU (`GemmKernels.MatMul`) | `3.74 ms` | **574.23 GFLOPS** |
-| **GEMM `2048 x 2048` FP32** | CPU (`GemmKernels.MatMul`) | `24.02 ms` | **715.15 GFLOPS** |
-| **GEMM `2048 x 2048` FP32** | RTX 4060 Resident (`DeviceResidentTensor`) | `1.850 ms` | **9.28 TFLOPS** |
-| **GEMM `2048 x 2048` FP32** | Vulkan 1.3 Resident (`VulkanGemmKernel`) | `3.462 ms` | **4.96 TFLOPS** |
-| **GEMM `2048 x 2048` FP32** | D3D12 Resident (`D3D12GemmKernel`) | `3.626 ms` | **4.74 TFLOPS** |
-| **Autograd MLP `64x128->256->16`** | CPU (`Linear`+`LayerNorm`+`GELU`+`CrossEntropy`+`AdamW`) | `0.679 ms/step` | `7,054 B/step` alloc |
+| **GEMM `1024 x 1024` FP32** | CPU (`GemmKernels.MatMul`) | `3.75 ms` | **572.98 GFLOPS** |
+| **GEMM `2048 x 2048` FP32** | CPU (`GemmKernels.MatMul`) | `21.46 ms` | **800.70 GFLOPS** |
+| **GEMM `2048 x 2048` FP32** | RTX 4060 Resident (`DeviceResidentTensor`) | `1.839 ms` | **9.34 TFLOPS** |
+| **GEMM `2048 x 2048` FP32** | Vulkan 1.3 Resident (`VulkanGemmKernel`) | `3.440 ms` | **4.99 TFLOPS** |
+| **GEMM `2048 x 2048` FP32** | D3D12 Resident (`D3D12GemmKernel`) | `4.300 ms` | **3.99 TFLOPS** |
+| **Autograd MLP `64x128->256->16`** | CPU (`Linear`+`LayerNorm`+`GELU`+`CrossEntropy`+`AdamW`) | `0.534 ms/step` | `7,041 B/step` alloc |
+| **`SiLU` Fwd+Bwd `1024x1024`** | CPU (`TensorOps.SiLU` + `AutogradTape`) | `1.994 ms` | `525.8M elems/s` |
+| **`BinaryCrossEntropyWithLogits` `1024x1024`** | CPU (`LossFunctions.BinaryCrossEntropyWithLogits`) | `21.845 ms` | `48.0M elems/s` |
 
 See [docs/benchmarks.md](docs/benchmarks.md) for copied vs. resident CUDA/D3D12/Vulkan numbers and Qwen 2.5 7B LoRA step latencies.
 

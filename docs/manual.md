@@ -53,7 +53,9 @@ using var contig = transposed.Contiguous();
 
 `TensorOps` records operations onto `AutogradTape.Current` when a tape is active:
 - `Add`, `Subtract`, `Multiply`, `Scale`, `MatMul`
-- `ReLU`, `Sigmoid`, `GELU`, `RMSNorm`, `Softmax(tensor, dim: -1)`
+- `ReLU`, `Sigmoid`, `GELU`, `SiLU`, `Dropout(a, dropProbability, training = true, rng = null)`, `RMSNorm`, `Softmax(tensor, dim: -1)`
+
+`TensorOps.SiLU` computes $x \cdot \sigma(x)$ using SIMD kernels (`ElementwiseKernels.SiLU` / `SiLUBackward`). `TensorOps.Dropout` applies inverted dropout scaling (`1 / (1 - dropProbability)`) during training and registers its generated mask tensor with `AutogradTape.TrackOwned(mask)` so the tape frees the mask deterministically upon disposal; when `training` is `false` or `dropProbability == 0.0f`, it returns `Scale(a, 1.0f)` without allocating a mask.
 
 ---
 
@@ -119,9 +121,11 @@ opt.Step();
 using var merged = lora.Merge();
 ```
 
-### Optimizers (`Glacier.Tensor.Optimizers`)
+### Optimizers & Training Utilities (`Glacier.Tensor.Optimizers`)
 
 - **`AdamW`** and **`SGD`** implement `IOptimizer` (`Step()`, `ZeroGrad()`, `Dispose()`).
+- **`OptimizerUtilities.ClipGradNorm(parameters, maxNorm, eps = 1e-6f)`:** Computes the global L2 gradient norm across all non-null `Tensor<float>.Grad` buffers (including non-contiguous views), rescales gradients in-place when `totalNorm > maxNorm`, and returns the pre-clip L2 norm.
+- **`OptimizerUtilities.CosineAnnealingLr(initialLr, epoch, totalEpochs, minLr = 0.0f)`:** Computes the half-cosine learning rate schedule clamped to `[0, max(1, totalEpochs)]`.
 
 ---
 
@@ -129,10 +133,11 @@ using var merged = lora.Merge();
 
 ### `LossFunctions`
 
-All five functions return `(float lossValue, Tensor<float> lossTensor)` compatible with `tape.Backward(lossTensor)`:
+All loss helpers return `(float lossValue, Tensor<float> lossTensor)` compatible with `tape.Backward(lossTensor)`:
 
 - `LossFunctions.MSELoss(predictions, targets)`
 - `LossFunctions.BinaryCrossEntropy(predictions, targets)`
+- `LossFunctions.BinaryCrossEntropyWithLogits(logits, targets)` — Log-sum-exp stabilized binary cross-entropy directly from raw logits (`max(z, 0) - z*y + log1p(exp(-|z|))`) with exact `(sigmoid(z) - y) * dLoss / n` backward gradients
 - `LossFunctions.CrossEntropy(logits, targets)`
 - `LossFunctions.CategoricalCrossEntropyLoss(...)`
 - `LossFunctions.BrierScoreLoss(...)` and `LossFunctions.ExpectedCalibrationError(...)`

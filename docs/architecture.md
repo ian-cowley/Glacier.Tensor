@@ -13,8 +13,9 @@ Tensor<T> (Shape8 dims, Strides8 strides, long ElementOffset, bool RequiresGrad)
 
 ## 2. Reverse-Mode Autograd Engine
 
-- **Scoped Tape Stack:** `AutogradTape` stores a `[ThreadStatic]` stack of active tapes so nested inner scopes isolate subgraphs and restore outer tapes when disposed.
-- **Backward Traversal:** Each `TapeEntry` records an `AutogradOp` enum tag, input/output tensor references, and integer/scalar metadata. Backward passes walk the tape in reverse topological order and accumulate into `Tensor<T>.Grad` using SIMD FMA kernels (`TensorBackwardKernels.AccumulateScaledSimd`).
+- **Scoped Tape Stack:** `AutogradTape` stores a `[ThreadStatic]` stack of active tapes so nested inner scopes isolate subgraphs and restore outer tapes when disposed. Ephemeral forward intermediates needed only during backward (such as `TensorOps.Dropout` masks) are registered via `AutogradTape.TrackOwned` and disposed with the tape.
+- **Backward Traversal:** Each `TapeEntry` records an `AutogradOp` enum tag (covering linear/GEMM, `SiLU`, `GELU`, `Dropout`, normalization, views, and `BinaryCrossEntropyWithLogitsLoss`), input/output tensor references, and integer/scalar metadata. Backward passes walk the tape in reverse topological order and accumulate into `Tensor<T>.Grad` using SIMD FMA kernels (`TensorBackwardKernels.AccumulateScaledSimd`).
+- **Elementwise, Loss & Optimizer Paths:** `ElementwiseKernels.SiLU` and `SiLUBackward` run parallel chunked SIMD passes once element counts reach `ParallelActivationThreshold`; `LossFunctions.BinaryCrossEntropyWithLogits` evaluates `max(z, 0) - z*y + log1p(exp(-|z|))` in `double` precision to prevent overflow on extreme logits; `OptimizerUtilities` handles global L2 gradient norm clipping across contiguous and strided gradient tensors plus cosine annealing schedules.
 - **Scratch Workspaces:** `AutogradScratchWorkspace` pools thread-local unmanaged scratch slabs for transformer forward/backward intermediate tensors.
 
 ---
