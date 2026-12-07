@@ -13,8 +13,11 @@ All measurements below come from physical hardware execution using the `Glacier.
 ## Reproduce Locally
 
 ```bash
-# Full console benchmark suite (CPU GEMM, Autograd MLP, LoRA layers, CUDA, D3D12, Vulkan)
+# Full console benchmark suite (CPU GEMM, Autograd MLP, LoRA layers, CUDA, FP64 Ozaki-II, D3D12, Vulkan)
 dotnet run --project benchmarks/Glacier.Tensor.Benchmarks/Glacier.Tensor.Benchmarks.csproj -c Release
+
+# IEEE FP64 Ozaki-II INT8-CRT vs native cublasDgemm vs CPU AVX-512 only
+dotnet run --project benchmarks/Glacier.Tensor.Benchmarks/Glacier.Tensor.Benchmarks.csproj -c Release -- --fp64
 
 # BenchmarkDotNet GEMM suite
 dotnet run --project benchmarks/Glacier.Tensor.Benchmarks/Glacier.Tensor.Benchmarks.csproj -c Release -- --bdn
@@ -65,3 +68,14 @@ Resident CUDA calls route through `CublasDriver.TrySgemm` when cuBLAS is present
 | `1024 x 1024` | Vulkan 1.3 Resident (`ExecuteResident`) | `0.529 ms` | **4,058.7 GFLOPS (`4.06 TFLOPS`)** | `3.93x` |
 | `2048 x 2048` | Vulkan 1.3 Copied (`VulkanGemmKernel.Execute`) | `8.983 ms` | `1,912.5 GFLOPS` | — |
 | `2048 x 2048` | Vulkan 1.3 Resident (`ExecuteResident`) | `3.440 ms` | **4,994.7 GFLOPS (`4.99 TFLOPS`)** | `2.61x` |
+
+## 4. IEEE FP64 (`double`) GEMM: CPU AVX-512 vs. Native `cublasDgemm` vs. Ozaki-II INT8-CRT
+
+Consumer and laptop GPUs heavily throttle native FP64 (RTX 4060 Laptop delivers ~`215 GFLOPS`), whereas `OzakiFp64GemmKernel` decomposes row/column L2-scaled `double` matrices across `S = 16` pairwise-coprime INT8 moduli (`<= 256`), executes strided batched INT8 Tensor Core GEMMs via `cublasGemmStridedBatchedEx`, and reconstructs 106-bit Double-Double products via CRT before rounding once back to `double` ([`arXiv:2609.37693`](https://arxiv.org/abs/2609.37693) INT8 scheme).
+
+| Matrix Size | CPU AVX-512 (`DoubleGemmKernels`) | Native `cublasDgemm` Resident (Copied) | Ozaki-II INT8-CRT Resident (Copied) | Speedup vs. Native / CPU (Resident) | Frobenius Rel. Error |
+| :--- | ---: | ---: | ---: | :---: | :---: |
+| `512 x 512` | `1.96 ms` (`137.3 GF`) | `1.94 ms` (`138.7 GF` / `2.60 ms`) | **`1.18 ms` (`227.2 GF` / `1.81 ms`)** | `1.6x` / `1.7x` | `7.57E-16` |
+| `1024 x 1024` | `11.22 ms` (`191.4 GF`) | `10.34 ms` (`207.8 GF` / `12.61 ms`) | **`3.47 ms` (`619.2 GF` / `5.54 ms`)** | `3.0x` / `3.2x` | `1.07E-15` |
+| `2048 x 2048` | `71.88 ms` (`239.0 GF`) | `82.41 ms` (`208.5 GF` / `90.08 ms`) | **`14.64 ms` (`1,173.3 GF` / `22.54 ms`)** | `5.6x` / `4.9x` | `1.51E-15` |
+| `4096 x 4096` | `677.28 ms` (`202.9 GF`) | `637.54 ms` (`215.6 GF` / `679.56 ms`) | **`67.47 ms` (`2,037.2 GF` / `150.76 ms`)** | **`9.4x` / `10.0x`** | `2.14E-15` |

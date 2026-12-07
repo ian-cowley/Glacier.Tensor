@@ -17,6 +17,10 @@ if (args.Length > 0 && args[0].Equals("--bdn", StringComparison.OrdinalIgnoreCas
 {
     BenchmarkRunner.Run<GemmBenchmarks>();
 }
+else if (args.Length > 0 && args[0].Equals("--fp64", StringComparison.OrdinalIgnoreCase))
+{
+    GpuBenchmarks.RunOzakiFp64Benchmark();
+}
 else
 {
     Console.WriteLine("Running high-precision GEMM microbenchmarks...\n");
@@ -53,6 +57,7 @@ else
     Console.WriteLine("\nAll CPU GEMM & Autograd microbenchmarks finished.\n");
     LoraBenchmarks.RunQwenComparison();
     GpuBenchmarks.RunGpuComparison();
+    GpuBenchmarks.RunOzakiFp64Benchmark();
     GpuBenchmarks.RunD3D12Benchmark();
     GpuBenchmarks.RunVulkanBenchmark();
 }

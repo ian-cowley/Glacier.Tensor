@@ -160,7 +160,28 @@ float loss = FusedCrossEntropyLoss.ComputeLossAndGradients(
 Pass a `GpuTarget` to `TensorOps.MatMul(a, b, target)` or `GpuAccelerator.AcceleratedMatMul(a, b, c, target)`:
 
 - `GpuTarget.Auto`, `GpuTarget.Cpu`, `GpuTarget.Nvidia`, `GpuTarget.NvidiaTensorCore`, `GpuTarget.Direct3D12`, `GpuTarget.Vulkan`, `GpuTarget.Amd`, `GpuTarget.DualGpu`.
-- Query hardware availability at runtime with `GpuAccelerator.IsGpuAvailable`, `HasNvidiaGpu`, `HasAmdGpu`, `HasDirect3D12`, `HasVulkan`, and `CublasDriver.IsAvailable`.
+- Query hardware availability at runtime with `GpuAccelerator.IsGpuAvailable`, `HasNvidiaGpu`, `HasAmdGpu`, `HasDirect3D12`, `HasVulkan`, `CublasDriver.IsAvailable`, `CublasDriver.HasDgemm`, and `GpuAccelerator.IsOzakiFp64Supported`.
+
+### IEEE FP64 (`Tensor<double>`) CPU & Ozaki-II GPU GEMM (`Fp64GemmMode`)
+
+`GpuAccelerator.AcceleratedMatMul(Tensor<double> a, Tensor<double> b, Tensor<double> c, Fp64GemmMode mode = Fp64GemmMode.Auto)` and `DoubleGemmKernels.MatMul` run high-precision `double` matrix multiplications across host and device tensors:
+
+```csharp
+using Glacier.Tensor.Compute;
+using Glacier.Tensor.Core;
+
+// Host-copied FP64 GEMM (routes small shapes to AVX-512 DoubleGemmKernels, >= 512^3 work to Ozaki-II INT8-CRT)
+GpuAccelerator.AcceleratedMatMul(aDouble, bDouble, cDouble, Fp64GemmMode.Auto);
+
+// Device-resident FP64 GEMM with zero per-call PCIe copies
+using var aDev = DeviceResidentTensor<double>.FromHost(aDouble);
+using var bDev = DeviceResidentTensor<double>.FromHost(bDouble);
+using var cDev = aDev.MatMul(bDev, mode: Fp64GemmMode.OzakiInt8);
+```
+
+- **`Fp64GemmMode.Auto`:** Uses cache-blocked AVX-512/AVX2 `DoubleGemmKernels` on CPU below `512^3` work for host operands, and `OzakiInt8` above crossover (or `NativeFp64` `cublasDgemm` below `384^3` for resident operands), with graceful fallback to `NativeFp64` -> `CpuSimd`.
+- **`Fp64GemmMode.OzakiInt8`:** Forces Ozaki Scheme II INT8 Chinese Remainder Theorem emulation (`S = 16` pairwise-coprime moduli `<= 256`, `cublasGemmStridedBatchedEx` INT8 Tensor Cores, 106-bit Double-Double CRT reconstruction), reaching `2.04 TFLOPS` (`9.4x` vs native `cublasDgemm`) on RTX 4060 Laptop at `4096 x 4096`.
+- **`Fp64GemmMode.NativeFp64` / `CpuSimd`:** Pin directly to `cublasDgemm_v2` or multi-threaded CPU SIMD.
 
 ### Persistent GPU Tensors (`DeviceResidentTensor<T>`)
 

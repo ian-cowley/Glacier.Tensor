@@ -12,6 +12,7 @@ namespace Glacier.Tensor.Compute;
 public sealed class CudaExecutionContext : IDisposable
 {
     private const nuint MaxPooledBufferBytes = 64u * 1024u * 1024u;
+    private const nuint MaxPooledOzakiScratchBytes = 512u * 1024u * 1024u;
     private static readonly ConcurrentQueue<CudaExecutionContext> s_pool = new();
     private static int s_poolCount;
     private static readonly int MaxPoolSize = Math.Max(32, Environment.ProcessorCount * 2);
@@ -23,6 +24,7 @@ public sealed class CudaExecutionContext : IDisposable
     public nuint CapA { get; private set; }
     public nuint CapB { get; private set; }
     public nuint CapC { get; private set; }
+    internal OzakiFp64GemmKernel.ScratchState? OzakiScratch { get; set; }
 
     private int _inPool;
     private int _disposed;
@@ -135,6 +137,7 @@ public sealed class CudaExecutionContext : IDisposable
             DevC = IntPtr.Zero;
             CapC = 0;
         }
+        OzakiScratch?.ShrinkIfOversized(MaxPooledOzakiScratchBytes);
     }
 
     private static nuint ComputeGrowthBytes(nuint currentCap, nuint requiredBytes)
@@ -264,6 +267,8 @@ public sealed class CudaExecutionContext : IDisposable
             DevC = IntPtr.Zero;
             CapC = 0;
         }
+        OzakiScratch?.Dispose();
+        OzakiScratch = null;
         if (Stream != IntPtr.Zero)
         {
             _ = CuDriver.StreamDestroy(Stream);

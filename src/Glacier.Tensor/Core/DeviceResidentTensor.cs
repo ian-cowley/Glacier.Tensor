@@ -463,3 +463,62 @@ public sealed unsafe class DeviceResidentTensor<T> : IDisposable where T : unman
         return $"DeviceResidentTensor<{typeof(T).Name}>(shape={_shape}, device={_buffer.DeviceType})";
     }
 }
+
+/// <summary>
+/// IEEE FP64 (<c>double</c>) resident GPU matrix multiplication extensions for <see cref="DeviceResidentTensor{T}"/>.
+/// </summary>
+public static class DeviceResidentTensorDoubleExtensions
+{
+    /// <summary>
+    /// Executes hardware-accelerated IEEE FP64 matrix multiplication directly on GPU resident memory
+    /// using Ozaki Scheme II INT8 Tensor Core CRT emulation (or native <c>cublasDgemm</c>).
+    /// </summary>
+    public static DeviceResidentTensor<double> MatMul(
+        this DeviceResidentTensor<double> a,
+        DeviceResidentTensor<double> other,
+        DeviceResidentTensor<double>? destination = null,
+        IntPtr stream = default,
+        Fp64GemmMode mode = Fp64GemmMode.Auto)
+    {
+        ArgumentNullException.ThrowIfNull(a);
+        ObjectDisposedException.ThrowIf(a.IsDisposed, a);
+        ArgumentNullException.ThrowIfNull(other);
+        ObjectDisposedException.ThrowIf(other.IsDisposed, other);
+
+        if (a.Rank != 2 || other.Rank != 2)
+            throw new ArgumentException("MatMul requires Rank 2 matrices.");
+        if (a.Shape[1] != other.Shape[0])
+            throw new ArgumentException($"Inner dimension mismatch: {a.Shape[1]} != {other.Shape[0]}");
+        if (!a.IsContiguous || !other.IsContiguous)
+            throw new InvalidOperationException("DeviceResidentTensor.MatMul requires contiguous tensors.");
+
+        int m = a.Shape[0];
+        int k = a.Shape[1];
+        int n = other.Shape[1];
+
+        if (destination != null)
+        {
+            ObjectDisposedException.ThrowIf(destination.IsDisposed, destination);
+            if (destination.Rank != 2)
+                throw new ArgumentException("MatMul destination must be a Rank 2 matrix.", nameof(destination));
+            if (destination.Shape[0] != m || destination.Shape[1] != n)
+                throw new ArgumentException($"Destination tensor shape [{destination.Shape[0]}, {destination.Shape[1]}] does not match product dimensions [{m}, {n}].", nameof(destination));
+            if (!destination.IsContiguous)
+                throw new InvalidOperationException("DeviceResidentTensor.MatMul requires a contiguous destination tensor.");
+        }
+        else
+        {
+            destination = DeviceResidentTensor<double>.Allocate(m, n);
+        }
+
+        if (a.DevicePointer != IntPtr.Zero && other.DevicePointer != IntPtr.Zero && destination.DevicePointer != IntPtr.Zero)
+        {
+            if (GpuAccelerator.ExecuteNvidiaDoubleGemmResident(a, other, destination, stream, mode))
+            {
+                return destination;
+            }
+        }
+
+        throw new InvalidOperationException("Resident GPU FP64 GEMM kernel execution failed on CUDA.");
+    }
+}

@@ -61,7 +61,7 @@ for (int epoch = 0; epoch < 25; epoch++)
 | **Reverse-Mode Autograd** | Scoped `[ThreadStatic]` tape stack supporting nested inner tapes, owned mask tracking, and reusable scratch workspaces | `AutogradTape`, `TapeEntry`, `AutogradOp`, `AutogradScratchWorkspace` |
 | **Layers, LoRA & Optimizers** | Prebuilt dense, normalization, and low-rank adapter layers with AdamW, SGD, gradient clipping, and cosine annealing | `Linear`, `LoraLinear`, `LayerNorm`, `Sequential`, `AdamW`, `SGD`, `OptimizerUtilities` |
 | **Losses & Fused Cross-Entropy** | Mean squared error, BCE, `BinaryCrossEntropyWithLogits`, cross-entropy, categorical cross-entropy, Brier/ECE, and tiled LM-head cross-entropy | `LossFunctions`, `FusedCrossEntropyLoss` |
-| **CPU & GPU Matrix Kernels** | AVX-512 / AVX2 / AdvSimd blocked GEMM plus CUDA, cuBLAS, Tensor Core WMMA, Direct3D 12, and Vulkan compute | `GemmKernels`, `GpuAccelerator`, `DeviceResidentTensor<T>`, `GpuTarget` |
+| **CPU & GPU Matrix Kernels** | AVX-512 / AVX2 / AdvSimd blocked FP32 & FP64 GEMM plus CUDA, cuBLAS, Tensor Core WMMA, Ozaki-II INT8-CRT FP64 emulation (`2.04 TFLOPS` on RTX 4060), Direct3D 12, and Vulkan compute | `GemmKernels`, `DoubleGemmKernels`, `GpuAccelerator`, `Fp64GemmMode`, `DeviceResidentTensor<T>`, `GpuTarget` |
 | **Ecosystem Interop** | Zero-copy/direct conversion with `Glacier.Polaris` data frames and `Glacier.Compute` ring AllReduce | `PolarisExtensions`, `GlacierDistributedTensorExtensions` |
 
 ## Platform & Compatibility
@@ -81,6 +81,9 @@ Measured with `dotnet run --project benchmarks/Glacier.Tensor.Benchmarks/Glacier
 | **GEMM `2048 x 2048` FP32** | RTX 4060 Resident (`DeviceResidentTensor`) | `1.839 ms` | **9.34 TFLOPS** |
 | **GEMM `2048 x 2048` FP32** | Vulkan 1.3 Resident (`VulkanGemmKernel`) | `3.440 ms` | **4.99 TFLOPS** |
 | **GEMM `2048 x 2048` FP32** | D3D12 Resident (`D3D12GemmKernel`) | `4.300 ms` | **3.99 TFLOPS** |
+| **GEMM `4096 x 4096` FP64** | CPU AVX-512 (`DoubleGemmKernels.MatMul`) | `677.28 ms` | **202.9 GFLOPS** |
+| **GEMM `4096 x 4096` FP64** | RTX 4060 Native `cublasDgemm` Resident | `637.54 ms` | **215.6 GFLOPS** |
+| **GEMM `4096 x 4096` FP64** | RTX 4060 Ozaki-II INT8-CRT Resident (`DeviceResidentTensor<double>.MatMul`) | `67.47 ms` | **2.04 TFLOPS (`9.4x` vs DGEMM, `frobRel=2.14e-15`)** |
 | **Autograd MLP `64x128->256->16`** | CPU (`Linear`+`LayerNorm`+`GELU`+`CrossEntropy`+`AdamW`) | `0.534 ms/step` | `7,041 B/step` alloc |
 | **`SiLU` Fwd+Bwd `1024x1024`** | CPU (`TensorOps.SiLU` + `AutogradTape`) | `1.994 ms` | `525.8M elems/s` |
 | **`BinaryCrossEntropyWithLogits` `1024x1024`** | CPU (`LossFunctions.BinaryCrossEntropyWithLogits`) | `21.845 ms` | `48.0M elems/s` |

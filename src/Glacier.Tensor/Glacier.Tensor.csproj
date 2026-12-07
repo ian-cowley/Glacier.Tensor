@@ -12,8 +12,8 @@
 
     <!-- NuGet Package Properties -->
     <PackageId>Glacier.Tensor</PackageId>
-    <Version>1.2.0</Version>
-    <PackageReleaseNotes>v1.2.0: Added autograd-backed TensorOps.SiLU, inverted-dropout TensorOps.Dropout with AutogradTape.TrackOwned, LossFunctions.BinaryCrossEntropyWithLogits, and OptimizerUtilities (ClipGradNorm, CosineAnnealingLr).</PackageReleaseNotes>
+    <Version>1.3.0</Version>
+    <PackageReleaseNotes>v1.3.0: Added Ozaki Scheme II INT8-CRT IEEE FP64 GPU GEMM (OzakiFp64GemmKernel up to 2.04 TFLOPS / 9.4x vs cublasDgemm on RTX 4060), DoubleGemmKernels (cache-blocked AVX-512 FP64 CPU GEMM), GpuAccelerator.AcceleratedMatMul(Tensor&lt;double&gt;, ...), DeviceResidentTensorDoubleExtensions.MatMul, Fp64GemmMode, and CublasDriver.TryDgemm / TryGemmInt8StridedBatched.</PackageReleaseNotes>
     <Authors>Ian Cowley</Authors>
     <Company>Glacier High-Performance Ecosystem</Company>
     <Description>Pure C# N-dimensional strided tensor engine and zero-allocation autograd framework for .NET 10. Native alternative to TensorFlow and PyTorch with cache-blocked AVX-512 GEMM, Glacier.Compute distributed ring AllReduce (NCCL alternative), and Polaris DataFrame zero-copy ingestion.</Description>
@@ -24,6 +24,10 @@
     <PackageTags>tensor;autograd;deep-learning;pytorch;tensorflow;gemm;simd;avx512;compute;allreduce;nccl;gpu;high-performance;net10;glacier</PackageTags>
     <PackageReadmeFile>README.md</PackageReadmeFile>
   </PropertyGroup>
+
+  <ItemGroup>
+    <InternalsVisibleTo Include="Glacier.Tensor.Tests" />
+  </ItemGroup>
 
   <ItemGroup>
     <None Include="..\..\README.md" Pack="true" PackagePath="\" />
