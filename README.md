@@ -2,12 +2,13 @@
 
 # Glacier.Tensor
 
-[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
-[![.NET 10](https://img.shields.io/badge/.NET-10.0-purple.svg)](https://dotnet.microsoft.com/)
+[![License: MIT](https://img.shields.io/badge/License-MIT-0891b2.svg)](LICENSE)
+[![.NET 10+](https://img.shields.io/badge/.NET-10%2B-512bd4.svg)](https://dotnet.microsoft.com/)
 [![Native AOT](https://img.shields.io/badge/Native%20AOT-Ready-brightgreen.svg)](https://learn.microsoft.com/dotnet/core/deploying/native-aot/)
 [![NuGet Version](https://img.shields.io/nuget/v/Glacier.Tensor.svg)](https://www.nuget.org/packages/Glacier.Tensor/)
+[![Website](https://img.shields.io/badge/Website-glaciersoftware.dev-06b6d4.svg)](https://glaciersoftware.dev/)
 
-`Glacier.Tensor` is an N-dimensional strided tensor, reverse-mode autograd, and neural-network kernel library written in pure C# for .NET 10.
+`Glacier.Tensor` is an N-dimensional strided tensor, reverse-mode autograd, and neural-network kernel library written in pure C# for .NET 10+.
 
 It provides unmanaged 64-byte-aligned tensors with zero-copy slicing and transposition, an autograd tape with nested scope isolation, cache-blocked CPU SIMD GEMM, GPU matrix multiplication across CUDA, Direct3D 12, and Vulkan, plus built-in layers, losses, LoRA adapters, and optimizers with no Python or C++ runtime dependencies.
 
