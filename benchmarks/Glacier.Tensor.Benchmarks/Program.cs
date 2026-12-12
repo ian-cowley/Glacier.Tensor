@@ -15,7 +15,11 @@ Console.WriteLine("================================");
 
 if (args.Length > 0 && args[0].Equals("--bdn", StringComparison.OrdinalIgnoreCase))
 {
-    BenchmarkRunner.Run<GemmBenchmarks>();
+    BenchmarkSwitcher.FromAssembly(typeof(GemmBenchmarks).Assembly).Run(args[1..]);
+}
+else if (args.Length > 0 && (args[0].StartsWith("--job", StringComparison.OrdinalIgnoreCase) || args[0].StartsWith("--filter", StringComparison.OrdinalIgnoreCase)))
+{
+    BenchmarkSwitcher.FromAssembly(typeof(GemmBenchmarks).Assembly).Run(args);
 }
 else if (args.Length > 0 && args[0].Equals("--fp64", StringComparison.OrdinalIgnoreCase))
 {

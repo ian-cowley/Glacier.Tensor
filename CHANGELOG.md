@@ -1,5 +1,12 @@
 # Changelog
 
+## v1.4.0
+
+- **Vision, Audio & Signal Layers (`Glacier.Tensor.Layers`):** Added `Conv1D`, `Conv2D` (`im2col` + GEMM via `ConvKernels`), `DepthwiseConv2D`, `ConvTranspose2D`, `MaxPool2D`, `AvgPool2D`, `BatchNorm1D`, `BatchNorm2D` (train/eval modes with running statistics), and `GroupNorm` with full `AutogradTape` forward and backward passes.
+- **Sequence & Attention Layers:** Added `Embedding` (with `paddingIdx` support), `ScaledDotProductAttention` (2D/3D/4D/GQA, additive and causal masks), `MultiHeadAttention`, `LSTM`, and `GRU` (multi-layer BPTT) with finite-difference verified autograd gradients.
+- **General Tensor Ops & Mixed Precision:** Added NumPy/PyTorch `BroadcastShapes` and broadcasted `Add`/`Sub`/`Subtract`/`Mul`/`Multiply`/`Div`/`Divide`, axis reductions (`Sum`, `Mean`, `Max`, `ArgMax`, `Var` with `axis` and `keepDim`), `Concat`, `Stack`, `Gather`, `Scatter`/`ScatterAdd`, and `Einsum`. Added `BFloat16`, `Half`/`BFloat16` cast helpers (`ToHalf`, `ToBFloat16`, `ToFloat32`), `AmpContext`, and `GradScaler` (dynamic loss scaling and Inf/NaN overflow step skipping).
+- **Serialization (`Glacier.Tensor.Serialization`):** Added `StateDict`, pure C# Native AOT `SafeTensorsSerializer` (`.safetensors` reader and writer), and pure C# Native AOT `OnnxGraphExporter` (binary ONNX IR v8 / Opset 18 protobuf exporter).
+
 ## v1.3.0
 
 - **IEEE FP64 GPU GEMM via Ozaki Scheme II INT8-CRT (`OzakiFp64GemmKernel`, `arXiv:2609.37693`):** Added `GpuAccelerator.AcceleratedMatMul(Tensor<double>, ...)`, `ExecuteNvidiaDoubleGemm`, `ExecuteNvidiaDoubleGemmResident`, `DeviceResidentTensorDoubleExtensions.MatMul`, `Fp64GemmMode`, and `CublasDriver.TryDgemm` / `TryGemmInt8StridedBatched`. Decomposes L2-scaled `double` inputs across `16` pairwise-coprime INT8 moduli (`~124.2` bits) via embedded `sm_75+` PTX (`max_abs`-normalized shifts, direct/shared-tiled transposed slicers, 106-bit Double-Double CRT reconstruction), reaching `2.04 TFLOPS` (`9.4x` vs native `cublasDgemm`, `frobRel = 2.14e-15`) at `4096 x 4096` on an RTX 4060 Laptop with automatic `(M, N)` tiling and `K`-chunking.

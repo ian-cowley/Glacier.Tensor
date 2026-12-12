@@ -7,8 +7,48 @@ namespace Glacier.Tensor.Core;
 /// <summary>
 /// Differentiable high-level tensor operations that seamlessly integrate with AutogradTape.
 /// </summary>
-public static class TensorOps
+public static partial class TensorOps
 {
+    public static bool TryBroadcastShapes(in Shape8 a, in Shape8 b, out Shape8 result)
+    {
+        int rank = Math.Max(a.Rank, b.Rank);
+        Span<int> dims = stackalloc int[rank];
+        int aOff = rank - a.Rank;
+        int bOff = rank - b.Rank;
+        for (int i = 0; i < rank; i++)
+        {
+            int da = i < aOff ? 1 : a[i - aOff];
+            int db = i < bOff ? 1 : b[i - bOff];
+            if (da == db)
+            {
+                dims[i] = da;
+            }
+            else if (da == 1)
+            {
+                dims[i] = db;
+            }
+            else if (db == 1)
+            {
+                dims[i] = da;
+            }
+            else
+            {
+                result = default;
+                return false;
+            }
+        }
+        result = new Shape8(dims);
+        return true;
+    }
+
+    public static Shape8 BroadcastShapes(in Shape8 a, in Shape8 b)
+    {
+        if (!TryBroadcastShapes(in a, in b, out var result))
+        {
+            throw new ArgumentException($"Shapes {a} and {b} are not broadcast-compatible.");
+        }
+        return result;
+    }
     public static Tensor<float> MatMul(Tensor<float> a, Tensor<float> b, GpuTarget target = GpuTarget.Auto)
     {
         ArgumentNullException.ThrowIfNull(a);
@@ -68,7 +108,10 @@ public static class TensorOps
 
     public static Tensor<float> Add(Tensor<float> a, Tensor<float> b)
     {
-        var c = new Tensor<float>(a.Shape);
+        ArgumentNullException.ThrowIfNull(a);
+        ArgumentNullException.ThrowIfNull(b);
+        var outShape = a.Shape.Equals(b.Shape) ? a.Shape : BroadcastShapes(a.Shape, b.Shape);
+        var c = new Tensor<float>(outShape);
         ElementwiseKernels.Add(a, b, c);
 
         c.RequiresGrad = a.RequiresGrad || b.RequiresGrad;
@@ -81,7 +124,10 @@ public static class TensorOps
 
     public static Tensor<float> Subtract(Tensor<float> a, Tensor<float> b)
     {
-        var c = new Tensor<float>(a.Shape);
+        ArgumentNullException.ThrowIfNull(a);
+        ArgumentNullException.ThrowIfNull(b);
+        var outShape = a.Shape.Equals(b.Shape) ? a.Shape : BroadcastShapes(a.Shape, b.Shape);
+        var c = new Tensor<float>(outShape);
         ElementwiseKernels.Subtract(a, b, c);
 
         c.RequiresGrad = a.RequiresGrad || b.RequiresGrad;
@@ -92,9 +138,14 @@ public static class TensorOps
         return c;
     }
 
+    public static Tensor<float> Sub(Tensor<float> a, Tensor<float> b) => Subtract(a, b);
+
     public static Tensor<float> Multiply(Tensor<float> a, Tensor<float> b)
     {
-        var c = new Tensor<float>(a.Shape);
+        ArgumentNullException.ThrowIfNull(a);
+        ArgumentNullException.ThrowIfNull(b);
+        var outShape = a.Shape.Equals(b.Shape) ? a.Shape : BroadcastShapes(a.Shape, b.Shape);
+        var c = new Tensor<float>(outShape);
         ElementwiseKernels.Multiply(a, b, c);
 
         c.RequiresGrad = a.RequiresGrad || b.RequiresGrad;
@@ -104,6 +155,26 @@ public static class TensorOps
         }
         return c;
     }
+
+    public static Tensor<float> Mul(Tensor<float> a, Tensor<float> b) => Multiply(a, b);
+
+    public static Tensor<float> Divide(Tensor<float> a, Tensor<float> b)
+    {
+        ArgumentNullException.ThrowIfNull(a);
+        ArgumentNullException.ThrowIfNull(b);
+        var outShape = a.Shape.Equals(b.Shape) ? a.Shape : BroadcastShapes(a.Shape, b.Shape);
+        var c = new Tensor<float>(outShape);
+        ElementwiseKernels.Divide(a, b, c);
+
+        c.RequiresGrad = a.RequiresGrad || b.RequiresGrad;
+        if (c.RequiresGrad)
+        {
+            AutogradTape.Current?.Record(new TapeEntry(AutogradOp.Divide, c, a, b));
+        }
+        return c;
+    }
+
+    public static Tensor<float> Div(Tensor<float> a, Tensor<float> b) => Divide(a, b);
 
     public static Tensor<float> Scale(Tensor<float> a, float scalar)
     {

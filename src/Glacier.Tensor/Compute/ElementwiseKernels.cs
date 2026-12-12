@@ -803,8 +803,19 @@ public static unsafe class ElementwiseKernels
         ArgumentNullException.ThrowIfNull(b);
         ArgumentNullException.ThrowIfNull(c);
 
-        if (a.ElementCount != b.ElementCount || a.ElementCount != c.ElementCount)
-            throw new ArgumentException("Tensor element counts must match for elementwise operations.");
+        bool exactMatch = a.Shape.Equals(b.Shape) && a.Shape.Equals(c.Shape);
+        bool isBroadcast = false;
+        if (!exactMatch)
+        {
+            if (TensorOps.TryBroadcastShapes(a.Shape, b.Shape, out var broadcasted) && broadcasted.Equals(c.Shape))
+            {
+                isBroadcast = true;
+            }
+            else if (a.ElementCount != b.ElementCount || a.ElementCount != c.ElementCount)
+            {
+                throw new ArgumentException($"Tensor shapes {a.Shape} and {b.Shape} are incompatible with output shape {c.Shape}.");
+            }
+        }
 
         using var aOwned = (a.IsContiguous && a.ElementOffset == 0) ? null : a.Contiguous();
         using var bOwned = (b.IsContiguous && b.ElementOffset == 0) ? null : b.Contiguous();
@@ -814,23 +825,116 @@ public static unsafe class ElementwiseKernels
         var bSrc = bOwned ?? b;
         var cDst = cOwned ?? c;
 
-        int n = checked((int)aSrc.ElementCount);
+        if (cDst.ElementCount == 0)
+        {
+            return;
+        }
+
         float* pA = aSrc.DataPointer;
         float* pB = bSrc.DataPointer;
         float* pC = cDst.DataPointer;
 
-        if (n >= ParallelElementThreshold)
+        if (!isBroadcast)
         {
-            ParallelChunked(n, (start, len) => BinaryChunk<TOp>(pA + start, pB + start, pC + start, len));
+            int n = checked((int)aSrc.ElementCount);
+            if (n >= ParallelElementThreshold)
+            {
+                ParallelChunked(n, (start, len) => BinaryChunk<TOp>(pA + start, pB + start, pC + start, len));
+            }
+            else
+            {
+                BinaryChunk<TOp>(pA, pB, pC, n);
+            }
         }
         else
         {
-            BinaryChunk<TOp>(pA, pB, pC, n);
+            ExecuteBinaryBroadcast<TOp>(pA, aSrc.Shape, aSrc.LongStrides, pB, bSrc.Shape, bSrc.LongStrides, pC, cDst.Shape);
         }
 
         if (cOwned != null)
         {
             Tensor<float>.CopyElements(cOwned, c);
+        }
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    private static void ExecuteBinaryBroadcast<TOp>(
+        float* pA, in Shape8 aShape, in Strides8 aLongStrides,
+        float* pB, in Shape8 bShape, in Strides8 bLongStrides,
+        float* pC, in Shape8 cShape)
+        where TOp : struct, IBinaryOp
+    {
+        int outRank = cShape.Rank;
+        if (outRank == 0)
+        {
+            pC[0] = TOp.Apply(pA[0], pB[0]);
+            return;
+        }
+
+        int aOffset = outRank - aShape.Rank;
+        int bOffset = outRank - bShape.Rank;
+        Span<long> aStrides = stackalloc long[outRank];
+        Span<long> bStrides = stackalloc long[outRank];
+        for (int k = 0; k < outRank; k++)
+        {
+            int ai = k - aOffset;
+            aStrides[k] = (ai < 0 || aShape[ai] == 1) ? 0L : aLongStrides[ai];
+            int bi = k - bOffset;
+            bStrides[k] = (bi < 0 || bShape[bi] == 1) ? 0L : bLongStrides[bi];
+        }
+
+        int innerLen = cShape[outRank - 1];
+        long aInnerStride = aStrides[outRank - 1];
+        long bInnerStride = bStrides[outRank - 1];
+
+        int outerRank = outRank - 1;
+        long outerCount = cShape.ElementCount / innerLen;
+
+        Span<int> coords = stackalloc int[Math.Max(1, outerRank)];
+        long aBase = 0;
+        long bBase = 0;
+        long cBase = 0;
+
+        for (long r = 0; r < outerCount; r++)
+        {
+            float* rowC = pC + cBase;
+            float* rowA = pA + aBase;
+            float* rowB = pB + bBase;
+
+            if (aInnerStride == 1 && bInnerStride == 1)
+            {
+                BinaryChunk<TOp>(rowA, rowB, rowC, innerLen);
+            }
+            else if (aInnerStride == 1 && bInnerStride == 0)
+            {
+                float bVal = *rowB;
+                for (int i = 0; i < innerLen; i++) rowC[i] = TOp.Apply(rowA[i], bVal);
+            }
+            else if (aInnerStride == 0 && bInnerStride == 1)
+            {
+                float aVal = *rowA;
+                for (int i = 0; i < innerLen; i++) rowC[i] = TOp.Apply(aVal, rowB[i]);
+            }
+            else
+            {
+                float val = TOp.Apply(*rowA, *rowB);
+                new Span<float>(rowC, innerLen).Fill(val);
+            }
+
+            cBase += innerLen;
+            for (int d = outerRank - 1; d >= 0; d--)
+            {
+                coords[d]++;
+                if (coords[d] < cShape[d])
+                {
+                    aBase += aStrides[d];
+                    bBase += bStrides[d];
+                    break;
+                }
+                aBase -= (long)(coords[d] - 1) * aStrides[d];
+                bBase -= (long)(coords[d] - 1) * bStrides[d];
+                coords[d] = 0;
+            }
         }
     }
 

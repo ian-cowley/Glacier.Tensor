@@ -6,6 +6,7 @@ using System.Runtime.InteropServices;
 using System.Runtime.Intrinsics;
 using Glacier.Tensor.Compute;
 using Glacier.Tensor.Core;
+using Glacier.Tensor.Layers;
 
 namespace Glacier.Tensor.Autograd;
 
@@ -24,6 +25,7 @@ public sealed class AutogradTape : IDisposable
 
     private readonly List<TapeEntry> _entries = new(256);
     private readonly List<Tensor<float>> _ownedIntermediates = new(32);
+    private readonly List<IDisposable> _ownedDisposables = new(16);
     private readonly AutogradScratchArena _scratchArena = new();
     private readonly HashSet<Tensor<float>> _intermediateOutputs = new(ReferenceEqualityComparer.Instance);
     private readonly Dictionary<Tensor<float>, Tensor<float>> _passGrads = new(ReferenceEqualityComparer.Instance);
@@ -42,6 +44,14 @@ public sealed class AutogradTape : IDisposable
         }
     }
 
+    internal void TrackOwned(IDisposable resource)
+    {
+        if (!_disposed)
+        {
+            _ownedDisposables.Add(resource);
+        }
+    }
+
     private void ReleaseOwnedIntermediates()
     {
         for (int i = 0; i < _ownedIntermediates.Count; i++)
@@ -49,6 +59,12 @@ public sealed class AutogradTape : IDisposable
             _ownedIntermediates[i].Dispose();
         }
         _ownedIntermediates.Clear();
+
+        for (int i = 0; i < _ownedDisposables.Count; i++)
+        {
+            _ownedDisposables[i].Dispose();
+        }
+        _ownedDisposables.Clear();
     }
 
     public void Watch(Tensor<float> tensor)
@@ -163,14 +179,37 @@ public sealed class AutogradTape : IDisposable
                     {
                         if (entry.Input0?.RequiresGrad == true && entry.Input1 != null)
                         {
-                            using var da = RentTemp(prevBackward, _scratchArena, entry.Input0.Shape);
+                            using var da = RentTemp(prevBackward, _scratchArena, dY.Shape);
                             ElementwiseKernels.Multiply(dY, entry.Input1, da);
                             AccumulateTarget(entry.Input0, da, prevBackward, _scratchArena, intermediateOutputs, passGrads, seedTarget);
                         }
                         if (entry.Input1?.RequiresGrad == true && entry.Input0 != null)
                         {
-                            using var db = RentTemp(prevBackward, _scratchArena, entry.Input1.Shape);
+                            using var db = RentTemp(prevBackward, _scratchArena, dY.Shape);
                             ElementwiseKernels.Multiply(dY, entry.Input0, db);
+                            AccumulateTarget(entry.Input1, db, prevBackward, _scratchArena, intermediateOutputs, passGrads, seedTarget);
+                        }
+                        break;
+                    }
+
+                    case AutogradOp.Divide:
+                    {
+                        if (entry.Input0?.RequiresGrad == true && entry.Input1 != null)
+                        {
+                            using var da = RentTemp(prevBackward, _scratchArena, dY.Shape);
+                            ElementwiseKernels.Divide(dY, entry.Input1, da);
+                            AccumulateTarget(entry.Input0, da, prevBackward, _scratchArena, intermediateOutputs, passGrads, seedTarget);
+                        }
+                        if (entry.Input1?.RequiresGrad == true && entry.Input0 != null && entry.Input1 != null)
+                        {
+                            using var bSq = RentTemp(prevBackward, _scratchArena, entry.Input1.Shape);
+                            ElementwiseKernels.Multiply(entry.Input1, entry.Input1, bSq);
+                            using var num = RentTemp(prevBackward, _scratchArena, dY.Shape);
+                            ElementwiseKernels.Multiply(dY, entry.Input0, num);
+                            using var negNum = RentTemp(prevBackward, _scratchArena, dY.Shape);
+                            ElementwiseKernels.Scale(num, -1.0f, negNum);
+                            using var db = RentTemp(prevBackward, _scratchArena, dY.Shape);
+                            ElementwiseKernels.Divide(negNum, bSq, db);
                             AccumulateTarget(entry.Input1, db, prevBackward, _scratchArena, intermediateOutputs, passGrads, seedTarget);
                         }
                         break;
@@ -503,6 +542,355 @@ public sealed class AutogradTape : IDisposable
                             using var dLogits = RentTemp(prevBackward, _scratchArena, logits.Shape);
                             Losses.LossFunctions.ComputeBinaryCrossEntropyWithLogitsGradient(logits, targets, dLogits, dLoss);
                             AccumulateTarget(logits, dLogits, prevBackward, _scratchArena, intermediateOutputs, passGrads, seedTarget);
+                        }
+                        break;
+                    }
+
+                    case AutogradOp.Sum:
+                    {
+                        if (entry.Input0?.RequiresGrad == true && entry.Context is ReductionTapeContext ctx)
+                        {
+                            using var dx = RentTemp(prevBackward, _scratchArena, entry.Input0.Shape);
+                            TensorOps.ComputeSumBackward(dY, dx, ctx.Axis);
+                            AccumulateTarget(entry.Input0, dx, prevBackward, _scratchArena, intermediateOutputs, passGrads, seedTarget);
+                        }
+                        break;
+                    }
+
+                    case AutogradOp.Mean:
+                    {
+                        if (entry.Input0?.RequiresGrad == true && entry.Context is ReductionTapeContext ctx)
+                        {
+                            using var dx = RentTemp(prevBackward, _scratchArena, entry.Input0.Shape);
+                            TensorOps.ComputeMeanBackward(dY, dx, ctx.Axis);
+                            AccumulateTarget(entry.Input0, dx, prevBackward, _scratchArena, intermediateOutputs, passGrads, seedTarget);
+                        }
+                        break;
+                    }
+
+                    case AutogradOp.Max:
+                    {
+                        if (entry.Input0?.RequiresGrad == true && entry.Context is ReductionTapeContext ctx)
+                        {
+                            using var dx = RentTemp(prevBackward, _scratchArena, entry.Input0.Shape);
+                            TensorOps.ComputeMaxBackward(dY, entry.Input0, entry.Output, dx, ctx.Axis);
+                            AccumulateTarget(entry.Input0, dx, prevBackward, _scratchArena, intermediateOutputs, passGrads, seedTarget);
+                        }
+                        break;
+                    }
+
+                    case AutogradOp.Var:
+                    {
+                        if (entry.Input0?.RequiresGrad == true && entry.Context is ReductionTapeContext ctx)
+                        {
+                            using var dx = RentTemp(prevBackward, _scratchArena, entry.Input0.Shape);
+                            TensorOps.ComputeVarBackward(dY, entry.Input0, dx, ctx.Axis, ctx.Unbiased);
+                            AccumulateTarget(entry.Input0, dx, prevBackward, _scratchArena, intermediateOutputs, passGrads, seedTarget);
+                        }
+                        break;
+                    }
+
+                    case AutogradOp.Concat:
+                    {
+                        if (entry.Context is ConcatTapeContext ctx)
+                        {
+                            int offset = 0;
+                            for (int idx = 0; idx < ctx.Inputs.Length; idx++)
+                            {
+                                var inp = ctx.Inputs[idx];
+                                int len = inp.Shape[ctx.Axis];
+                                if (inp.RequiresGrad && len > 0)
+                                {
+                                    using var slice = dY.Slice(ctx.Axis, offset, len);
+                                    using var contig = slice.Contiguous();
+                                    AccumulateTarget(inp, contig, prevBackward, _scratchArena, intermediateOutputs, passGrads, seedTarget);
+                                }
+                                offset += len;
+                            }
+                        }
+                        break;
+                    }
+
+                    case AutogradOp.Stack:
+                    {
+                        if (entry.Context is StackTapeContext ctx)
+                        {
+                            for (int idx = 0; idx < ctx.Inputs.Length; idx++)
+                            {
+                                var inp = ctx.Inputs[idx];
+                                if (inp.RequiresGrad)
+                                {
+                                    using var slice = dY.Slice(ctx.Axis, idx, 1);
+                                    using var reshaped = slice.Reshape(inp.Shape.AsSpan());
+                                    AccumulateTarget(inp, reshaped, prevBackward, _scratchArena, intermediateOutputs, passGrads, seedTarget);
+                                }
+                            }
+                        }
+                        break;
+                    }
+
+                    case AutogradOp.Gather:
+                    {
+                        if (entry.Input0?.RequiresGrad == true && entry.Context is GatherTapeContext ctx)
+                        {
+                            using var dx = RentTemp(prevBackward, _scratchArena, entry.Input0.Shape);
+                            TensorOps.ComputeGatherBackward(dY, ctx.Indices, ctx.Axis, dx);
+                            AccumulateTarget(entry.Input0, dx, prevBackward, _scratchArena, intermediateOutputs, passGrads, seedTarget);
+                        }
+                        break;
+                    }
+
+                    case AutogradOp.Scatter:
+                    {
+                        if (entry.Context is ScatterTapeContext ctx)
+                        {
+                            Tensor<float>? dIn = entry.Input0?.RequiresGrad == true ? RentTemp(prevBackward, _scratchArena, entry.Input0.Shape) : null;
+                            Tensor<float>? dSrc = entry.Input1?.RequiresGrad == true ? RentTemp(prevBackward, _scratchArena, entry.Input1.Shape) : null;
+                            if (dIn != null || dSrc != null)
+                            {
+                                using var scopeIn = dIn;
+                                using var scopeSrc = dSrc;
+                                TensorOps.ComputeScatterBackward(dY, ctx.Indices, ctx.Axis, ctx.ReduceAdd, dIn, dSrc);
+                                if (dIn != null) AccumulateTarget(entry.Input0!, dIn, prevBackward, _scratchArena, intermediateOutputs, passGrads, seedTarget);
+                                if (dSrc != null) AccumulateTarget(entry.Input1!, dSrc, prevBackward, _scratchArena, intermediateOutputs, passGrads, seedTarget);
+                            }
+                        }
+                        break;
+                    }
+
+                    case AutogradOp.Einsum:
+                    {
+                        if (entry.Context is EinsumTapeContext ctx)
+                        {
+                            TensorOps.ComputeEinsumBackward(ctx.Equation, ctx.Operands, dY,
+                                (target, delta) => AccumulateTarget(target, delta, prevBackward, _scratchArena, intermediateOutputs, passGrads, seedTarget));
+                        }
+                        break;
+                    }
+
+                    case AutogradOp.Conv1D:
+                    {
+                        if (entry.Context is Conv2DTapeContext ctx && entry.Input0 != null && entry.Input1 != null)
+                        {
+                            var inp = entry.Input0;
+                            var w = entry.Input1;
+                            var b = entry.Input2;
+                            Tensor<float>? dIn = inp.RequiresGrad ? RentTemp(prevBackward, _scratchArena, inp.Shape) : null;
+                            Tensor<float>? dW = w.RequiresGrad ? RentTemp(prevBackward, _scratchArena, w.Shape) : null;
+                            Tensor<float>? dB = b?.RequiresGrad == true ? RentTemp(prevBackward, _scratchArena, b.Shape) : null;
+                            if (dIn != null || dW != null || dB != null)
+                            {
+                                using var sIn = dIn; using var sW = dW; using var sB = dB;
+                                Conv1D.Backward(dY, inp, w, b, ctx, dIn, dW, dB);
+                                if (dIn != null) AccumulateTarget(inp, dIn, prevBackward, _scratchArena, intermediateOutputs, passGrads, seedTarget);
+                                if (dW != null) AccumulateTarget(w, dW, prevBackward, _scratchArena, intermediateOutputs, passGrads, seedTarget);
+                                if (dB != null) AccumulateTarget(b!, dB, prevBackward, _scratchArena, intermediateOutputs, passGrads, seedTarget);
+                            }
+                        }
+                        break;
+                    }
+
+                    case AutogradOp.Conv2D:
+                    case AutogradOp.DepthwiseConv2D:
+                    {
+                        if (entry.Context is Conv2DTapeContext ctx && entry.Input0 != null && entry.Input1 != null)
+                        {
+                            var inp = entry.Input0;
+                            var w = entry.Input1;
+                            var b = entry.Input2;
+                            Tensor<float>? dIn = inp.RequiresGrad ? RentTemp(prevBackward, _scratchArena, inp.Shape) : null;
+                            Tensor<float>? dW = w.RequiresGrad ? RentTemp(prevBackward, _scratchArena, w.Shape) : null;
+                            Tensor<float>? dB = b?.RequiresGrad == true ? RentTemp(prevBackward, _scratchArena, b.Shape) : null;
+                            if (dIn != null || dW != null || dB != null)
+                            {
+                                using var sIn = dIn; using var sW = dW; using var sB = dB;
+                                ConvKernels.Conv2DBackward(dY, inp, w, dIn, dW, dB,
+                                    ctx.StrideH, ctx.StrideW, ctx.PadH, ctx.PadW, ctx.DilationH, ctx.DilationW, ctx.Groups);
+                                if (dIn != null) AccumulateTarget(inp, dIn, prevBackward, _scratchArena, intermediateOutputs, passGrads, seedTarget);
+                                if (dW != null) AccumulateTarget(w, dW, prevBackward, _scratchArena, intermediateOutputs, passGrads, seedTarget);
+                                if (dB != null) AccumulateTarget(b!, dB, prevBackward, _scratchArena, intermediateOutputs, passGrads, seedTarget);
+                            }
+                        }
+                        break;
+                    }
+
+                    case AutogradOp.ConvTranspose2D:
+                    {
+                        if (entry.Context is Conv2DTapeContext ctx && entry.Input0 != null && entry.Input1 != null)
+                        {
+                            var inp = entry.Input0;
+                            var w = entry.Input1;
+                            var b = entry.Input2;
+                            Tensor<float>? dIn = inp.RequiresGrad ? RentTemp(prevBackward, _scratchArena, inp.Shape) : null;
+                            Tensor<float>? dW = w.RequiresGrad ? RentTemp(prevBackward, _scratchArena, w.Shape) : null;
+                            Tensor<float>? dB = b?.RequiresGrad == true ? RentTemp(prevBackward, _scratchArena, b.Shape) : null;
+                            if (dIn != null || dW != null || dB != null)
+                            {
+                                using var sIn = dIn; using var sW = dW; using var sB = dB;
+                                ConvKernels.ConvTranspose2DBackward(dY, inp, w, dIn, dW, dB,
+                                    ctx.StrideH, ctx.StrideW, ctx.PadH, ctx.PadW, ctx.DilationH, ctx.DilationW, ctx.Groups);
+                                if (dIn != null) AccumulateTarget(inp, dIn, prevBackward, _scratchArena, intermediateOutputs, passGrads, seedTarget);
+                                if (dW != null) AccumulateTarget(w, dW, prevBackward, _scratchArena, intermediateOutputs, passGrads, seedTarget);
+                                if (dB != null) AccumulateTarget(b!, dB, prevBackward, _scratchArena, intermediateOutputs, passGrads, seedTarget);
+                            }
+                        }
+                        break;
+                    }
+
+                    case AutogradOp.MaxPool2D:
+                    {
+                        if (entry.Input0?.RequiresGrad == true && entry.Context is MaxPool2DTapeContext ctx)
+                        {
+                            using var dIn = RentTemp(prevBackward, _scratchArena, entry.Input0.Shape);
+                            MaxPool2D.Backward(dY, ctx.MaxIndices, dIn);
+                            AccumulateTarget(entry.Input0, dIn, prevBackward, _scratchArena, intermediateOutputs, passGrads, seedTarget);
+                        }
+                        break;
+                    }
+
+                    case AutogradOp.AvgPool2D:
+                    {
+                        if (entry.Input0?.RequiresGrad == true && entry.Context is AvgPool2DTapeContext ctx)
+                        {
+                            using var dIn = RentTemp(prevBackward, _scratchArena, entry.Input0.Shape);
+                            AvgPool2D.Backward(dY, ctx, dIn);
+                            AccumulateTarget(entry.Input0, dIn, prevBackward, _scratchArena, intermediateOutputs, passGrads, seedTarget);
+                        }
+                        break;
+                    }
+
+                    case AutogradOp.BatchNorm1D:
+                    case AutogradOp.BatchNorm2D:
+                    {
+                        if (entry.Context is BatchNormTapeContext ctx && entry.Input0 != null)
+                        {
+                            var inp = entry.Input0;
+                            var w = entry.Input1;
+                            var b = entry.Input2;
+                            Tensor<float>? dIn = inp.RequiresGrad ? RentTemp(prevBackward, _scratchArena, inp.Shape) : null;
+                            Tensor<float>? dW = w?.RequiresGrad == true ? RentTemp(prevBackward, _scratchArena, w.Shape) : null;
+                            Tensor<float>? dB = b?.RequiresGrad == true ? RentTemp(prevBackward, _scratchArena, b.Shape) : null;
+                            if (dIn != null || dW != null || dB != null)
+                            {
+                                using var sIn = dIn; using var sW = dW; using var sB = dB;
+                                BatchNormCore.Backward(dY, inp, w, ctx, dIn, dW, dB);
+                                if (dIn != null) AccumulateTarget(inp, dIn, prevBackward, _scratchArena, intermediateOutputs, passGrads, seedTarget);
+                                if (dW != null) AccumulateTarget(w!, dW, prevBackward, _scratchArena, intermediateOutputs, passGrads, seedTarget);
+                                if (dB != null) AccumulateTarget(b!, dB, prevBackward, _scratchArena, intermediateOutputs, passGrads, seedTarget);
+                            }
+                        }
+                        break;
+                    }
+
+                    case AutogradOp.GroupNorm:
+                    {
+                        if (entry.Context is GroupNormTapeContext ctx && entry.Input0 != null)
+                        {
+                            var inp = entry.Input0;
+                            var w = entry.Input1;
+                            var b = entry.Input2;
+                            Tensor<float>? dIn = inp.RequiresGrad ? RentTemp(prevBackward, _scratchArena, inp.Shape) : null;
+                            Tensor<float>? dW = w?.RequiresGrad == true ? RentTemp(prevBackward, _scratchArena, w.Shape) : null;
+                            Tensor<float>? dB = b?.RequiresGrad == true ? RentTemp(prevBackward, _scratchArena, b.Shape) : null;
+                            if (dIn != null || dW != null || dB != null)
+                            {
+                                using var sIn = dIn; using var sW = dW; using var sB = dB;
+                                GroupNorm.Backward(dY, inp, w, ctx, dIn, dW, dB);
+                                if (dIn != null) AccumulateTarget(inp, dIn, prevBackward, _scratchArena, intermediateOutputs, passGrads, seedTarget);
+                                if (dW != null) AccumulateTarget(w!, dW, prevBackward, _scratchArena, intermediateOutputs, passGrads, seedTarget);
+                                if (dB != null) AccumulateTarget(b!, dB, prevBackward, _scratchArena, intermediateOutputs, passGrads, seedTarget);
+                            }
+                        }
+                        break;
+                    }
+
+                    case AutogradOp.Embedding:
+                    {
+                        if (entry.Input0?.RequiresGrad == true && entry.Context is EmbeddingTapeContext ctx)
+                        {
+                            using var dW = RentTemp(prevBackward, _scratchArena, entry.Input0.Shape);
+                            Embedding.Backward(dY, ctx.Indices, ctx.PaddingIdx, dW);
+                            AccumulateTarget(entry.Input0, dW, prevBackward, _scratchArena, intermediateOutputs, passGrads, seedTarget);
+                        }
+                        break;
+                    }
+
+                    case AutogradOp.ScaledDotProductAttention:
+                    {
+                        if (entry.Context is AttentionTapeContext ctx)
+                        {
+                            Tensor<float>? dQ = ctx.Query.RequiresGrad ? RentTemp(prevBackward, _scratchArena, ctx.Query.Shape) : null;
+                            Tensor<float>? dK = ctx.Key.RequiresGrad ? RentTemp(prevBackward, _scratchArena, ctx.Key.Shape) : null;
+                            Tensor<float>? dV = ctx.Value.RequiresGrad ? RentTemp(prevBackward, _scratchArena, ctx.Value.Shape) : null;
+                            if (dQ != null || dK != null || dV != null)
+                            {
+                                using var sQ = dQ; using var sK = dK; using var sV = dV;
+                                TensorOps.ComputeScaledDotProductAttentionBackward(dY, ctx, dQ, dK, dV);
+                                if (dQ != null) AccumulateTarget(ctx.Query, dQ, prevBackward, _scratchArena, intermediateOutputs, passGrads, seedTarget);
+                                if (dK != null) AccumulateTarget(ctx.Key, dK, prevBackward, _scratchArena, intermediateOutputs, passGrads, seedTarget);
+                                if (dV != null) AccumulateTarget(ctx.Value, dV, prevBackward, _scratchArena, intermediateOutputs, passGrads, seedTarget);
+                            }
+                        }
+                        break;
+                    }
+
+                    case AutogradOp.LSTM:
+                    {
+                        if (entry.Context is LstmTapeContext ctx)
+                        {
+                            var role = (RecurrentTapeRole)entry.IntParam0;
+                            if (role == RecurrentTapeRole.FinalCell)
+                            {
+                                ctx.PendingDCn?.Dispose();
+                                ctx.PendingDCn = dY.Contiguous();
+                                if (!passGrads.ContainsKey(ctx.PrimaryOutput))
+                                {
+                                    passGrads[ctx.PrimaryOutput] = RentTemp(prevBackward, _scratchArena, ctx.PrimaryOutput.Shape);
+                                }
+                            }
+                            else if (role == RecurrentTapeRole.FinalHidden)
+                            {
+                                ctx.PendingDHn?.Dispose();
+                                ctx.PendingDHn = dY.Contiguous();
+                                if (!passGrads.ContainsKey(ctx.PrimaryOutput))
+                                {
+                                    passGrads[ctx.PrimaryOutput] = RentTemp(prevBackward, _scratchArena, ctx.PrimaryOutput.Shape);
+                                }
+                            }
+                            else
+                            {
+                                LSTM.Backward(dY, ctx,
+                                    (target, delta) => AccumulateTarget(target, delta, prevBackward, _scratchArena, intermediateOutputs, passGrads, seedTarget));
+                                ctx.PendingDHn?.Dispose();
+                                ctx.PendingDCn?.Dispose();
+                                ctx.PendingDHn = null;
+                                ctx.PendingDCn = null;
+                            }
+                        }
+                        break;
+                    }
+
+                    case AutogradOp.GRU:
+                    {
+                        if (entry.Context is GruTapeContext ctx)
+                        {
+                            var role = (RecurrentTapeRole)entry.IntParam0;
+                            if (role == RecurrentTapeRole.FinalHidden)
+                            {
+                                ctx.PendingDHn?.Dispose();
+                                ctx.PendingDHn = dY.Contiguous();
+                                if (!passGrads.ContainsKey(ctx.PrimaryOutput))
+                                {
+                                    passGrads[ctx.PrimaryOutput] = RentTemp(prevBackward, _scratchArena, ctx.PrimaryOutput.Shape);
+                                }
+                            }
+                            else
+                            {
+                                GRU.Backward(dY, ctx,
+                                    (target, delta) => AccumulateTarget(target, delta, prevBackward, _scratchArena, intermediateOutputs, passGrads, seedTarget));
+                                ctx.PendingDHn?.Dispose();
+                                ctx.PendingDHn = null;
+                            }
                         }
                         break;
                     }

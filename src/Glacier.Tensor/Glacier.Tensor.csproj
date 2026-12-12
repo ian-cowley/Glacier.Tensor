@@ -12,8 +12,8 @@
 
     <!-- NuGet Package Properties -->
     <PackageId>Glacier.Tensor</PackageId>
-    <Version>1.3.0</Version>
-    <PackageReleaseNotes>v1.3.0: Added Ozaki Scheme II INT8-CRT IEEE FP64 GPU GEMM (OzakiFp64GemmKernel up to 2.04 TFLOPS / 9.4x vs cublasDgemm on RTX 4060), DoubleGemmKernels (cache-blocked AVX-512 FP64 CPU GEMM), GpuAccelerator.AcceleratedMatMul(Tensor&lt;double&gt;, ...), DeviceResidentTensorDoubleExtensions.MatMul, Fp64GemmMode, and CublasDriver.TryDgemm / TryGemmInt8StridedBatched.</PackageReleaseNotes>
+    <Version>1.4.0</Version>
+    <PackageReleaseNotes>v1.4.0: Added Conv1D, Conv2D (im2col+GEMM), DepthwiseConv2D, ConvTranspose2D, MaxPool2D, AvgPool2D, BatchNorm1D, BatchNorm2D, GroupNorm, Embedding, ScaledDotProductAttention, MultiHeadAttention, LSTM, GRU with full AutogradTape forward/backward; NumPy broadcasting, axis reductions (Sum/Mean/Max/ArgMax/Var), Concat, Stack, Gather, Scatter, Einsum; BFloat16, Half/BF16 casts, AmpContext, GradScaler; pure C# Native AOT StateDict .safetensors codec and OnnxGraphExporter.</PackageReleaseNotes>
     <Authors>Ian Cowley</Authors>
     <Company>Glacier High-Performance Ecosystem</Company>
     <Description>Pure C# N-dimensional strided tensor engine and zero-allocation autograd framework for .NET 10. Native alternative to TensorFlow and PyTorch with cache-blocked AVX-512 GEMM, Glacier.Compute distributed ring AllReduce (NCCL alternative), and Polaris DataFrame zero-copy ingestion.</Description>

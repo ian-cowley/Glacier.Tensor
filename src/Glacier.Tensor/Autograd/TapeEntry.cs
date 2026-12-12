@@ -27,7 +27,30 @@ public enum AutogradOp : int
     BrierScoreLoss = 20,
     SiLU = 21,
     Dropout = 22,
-    BinaryCrossEntropyWithLogitsLoss = 23
+    BinaryCrossEntropyWithLogitsLoss = 23,
+    Divide = 24,
+    Sum = 25,
+    Mean = 26,
+    Max = 27,
+    Var = 28,
+    Concat = 29,
+    Stack = 30,
+    Gather = 31,
+    Scatter = 32,
+    Einsum = 33,
+    Conv1D = 34,
+    Conv2D = 35,
+    DepthwiseConv2D = 36,
+    ConvTranspose2D = 37,
+    MaxPool2D = 38,
+    AvgPool2D = 39,
+    BatchNorm1D = 40,
+    BatchNorm2D = 41,
+    GroupNorm = 42,
+    Embedding = 43,
+    ScaledDotProductAttention = 44,
+    LSTM = 45,
+    GRU = 46
 }
 
 /// <summary>
@@ -44,6 +67,7 @@ public readonly struct TapeEntry
     public readonly int IntParam0;
     public readonly int IntParam1;
     public readonly int IntParam2;
+    public readonly object? Context;
 
     public TapeEntry(
         AutogradOp op,
@@ -55,6 +79,21 @@ public readonly struct TapeEntry
         int intParam0 = 0,
         int intParam1 = 0,
         int intParam2 = 0)
+        : this(op, output, input0, input1, scalar, input2, intParam0, intParam1, intParam2, context: null)
+    {
+    }
+
+    public TapeEntry(
+        AutogradOp op,
+        Tensor<float> output,
+        Tensor<float>? input0,
+        Tensor<float>? input1,
+        float scalar,
+        Tensor<float>? input2,
+        int intParam0,
+        int intParam1,
+        int intParam2,
+        object? context)
     {
         Op = op;
         Output = output;
@@ -65,5 +104,6 @@ public readonly struct TapeEntry
         IntParam0 = intParam0;
         IntParam1 = intParam1;
         IntParam2 = intParam2;
+        Context = context;
     }
 }

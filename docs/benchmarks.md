@@ -79,3 +79,17 @@ Consumer and laptop GPUs heavily throttle native FP64 (RTX 4060 Laptop delivers 
 | `1024 x 1024` | `11.22 ms` (`191.4 GF`) | `10.34 ms` (`207.8 GF` / `12.61 ms`) | **`3.47 ms` (`619.2 GF` / `5.54 ms`)** | `3.0x` / `3.2x` | `1.07E-15` |
 | `2048 x 2048` | `71.88 ms` (`239.0 GF`) | `82.41 ms` (`208.5 GF` / `90.08 ms`) | **`14.64 ms` (`1,173.3 GF` / `22.54 ms`)** | `5.6x` / `4.9x` | `1.51E-15` |
 | `4096 x 4096` | `677.28 ms` (`202.9 GF`) | `637.54 ms` (`215.6 GF` / `679.56 ms`) | **`67.47 ms` (`2,037.2 GF` / `150.76 ms`)** | **`9.4x` / `10.0x`** | `2.14E-15` |
+
+---
+
+## 5. Deep Learning Layers & SafeTensors Serialization (`v1.4.0`)
+
+Measured with BenchmarkDotNet v0.15.8 (`ShortRun`, `IterationCount=3`, `WarmupCount=3`) via `$env:NuGetAudit='false'; dotnet run --project benchmarks/Glacier.Tensor.Benchmarks/Glacier.Tensor.Benchmarks.csproj -c Release -- --job short --filter *DeepLearningBenchmarks*` on AMD Ryzen AI 9 HX 370 (`.NET 10.0.15`, X64 RyuJIT x86-64-v4, Windows 11):
+
+| Method | Mean Latency | StdDev | Managed Alloc / Op |
+| :--- | ---: | ---: | ---: |
+| **`Conv2D` Fwd+Bwd `[4, 32, 32, 32] -> 64`** | **7,232.6 us (`7.233 ms`)** | `736.21 us` | `22.93 KB` |
+| **`BatchNorm2D` Fwd+Bwd `[4, 64, 32, 32]`** | **1,249.9 us (`1.250 ms`)** | `22.73 us` | `18.84 KB` |
+| **`MultiHeadAttention` Fwd+Bwd `[4, 32, 128]` (4 heads)** | **2,598.1 us (`2.598 ms`)** | `136.73 us` | `112.63 KB` |
+| **`LSTM` Fwd+Bwd `[4, 24, 64] -> 128`** | **2,857.1 us (`2.857 ms`)** | `415.64 us` | `130.74 KB` |
+| **`SafeTensorsSerializer` Round-Trip (`MHA` `StateDict`)** | **266.7 us (`0.267 ms`)** | `9.78 us` | `1,260 KB` |
