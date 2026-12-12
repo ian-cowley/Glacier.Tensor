@@ -93,3 +93,21 @@ Measured with BenchmarkDotNet v0.15.8 (`ShortRun`, `IterationCount=3`, `WarmupCo
 | **`MultiHeadAttention` Fwd+Bwd `[4, 32, 128]` (4 heads)** | **2,598.1 us (`2.598 ms`)** | `136.73 us` | `112.63 KB` |
 | **`LSTM` Fwd+Bwd `[4, 24, 64] -> 128`** | **2,857.1 us (`2.857 ms`)** | `415.64 us` | `130.74 KB` |
 | **`SafeTensorsSerializer` Round-Trip (`MHA` `StateDict`)** | **266.7 us (`0.267 ms`)** | `9.78 us` | `1,260 KB` |
+
+---
+
+## 6. ONNX Export Conformance (`onnx` 1.23.2 / `onnxruntime` 1.32.0)
+
+`OnnxExportConformanceTests` exports models to `tests/Glacier.Tensor.Tests/Fixtures/export/`, and `check_onnx_export.py` validates each graph against `onnx.checker.check_model(model, full_check=True)` and `onnxruntime.InferenceSession` (`CPUExecutionProvider`):
+
+| Exported Model | Layers Exercised | `onnx.checker` | Max Abs Diff | Max Rel Diff | Status |
+| :--- | :--- | :---: | ---: | ---: | :---: |
+| **`mlp_linear_gelu`** | `Sequential`, `Linear`, `GELU` | `OK` | `5.960e-08` | `4.449e-06` | **PASS** |
+| **`cnn_conv_bn_relu_pool`** | `Conv2D`, `BatchNorm2D` (eval), `ReLU`, `MaxPool2D` | `OK` | `7.153e-07` | `6.610e-06` | **PASS** |
+| **`mha`** | `MultiHeadAttention` | `OK` | `1.192e-07` | `6.556e-06` | **PASS** |
+| **`mha_causal`** | `MultiHeadAttention` (`isCausal: true`) | `OK` | `2.384e-07` | `1.894e-06` | **PASS** |
+| **`lstm`** | `LSTM` (batch-first) | `OK` | `5.960e-08` | `2.254e-07` | **PASS** |
+| **`gru_layernorm`** | `GRU` (batch-first), `LayerNorm` | `OK` | `3.576e-07` | `1.335e-06` | **PASS** |
+
+- **Verified ONNX round-trip layers:** `Sequential`, `Linear`, `GELU`, `Conv2D`, `BatchNorm2D`, `ReLU`, `MaxPool2D`, `MultiHeadAttention`, `LSTM`, `GRU`, and `LayerNorm`.
+- **Experimental ONNX export paths (not yet validated against `onnxruntime`):** `Conv1D`, `DepthwiseConv2D`, `ConvTranspose2D`, `AvgPool2D`, `BatchNorm1D`, `GroupNorm`, `Embedding`, `LoraLinear`, `SiLU`, and `Sigmoid`.

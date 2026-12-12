@@ -204,9 +204,12 @@ Export supported `ILayer` and `Sequential` models directly to binary `.onnx` (IR
 using Glacier.Tensor.Layers;
 using Glacier.Tensor.Serialization;
 
-using var net = new Sequential(new Conv2D(3, 8, kernelSize: 3, padding: 1), new BatchNorm2D(8), new MaxPool2D(2));
+using var net = new Sequential(new Conv2D(3, 8, kernelSize: 3, padding: 1), new BatchNorm2D(8), new ReLU(), new MaxPool2D(2));
 OnnxGraphExporter.Export(net, [1, 3, 32, 32], "vision_net.onnx", modelName: "vision_net");
 ```
+
+- **Verified `onnxruntime` round-trip layers:** `Sequential`, `Linear`, `GELU`, `Conv2D`, `BatchNorm2D`, `ReLU`, `MaxPool2D`, `MultiHeadAttention`, `LSTM`, `GRU`, and `LayerNorm` pass `onnx.checker.check_model` and `onnxruntime` (`MaxAbsDiff <= 7.153e-7`).
+- **Experimental export paths (not yet validated against `onnxruntime`):** `Conv1D`, `DepthwiseConv2D`, `ConvTranspose2D`, `AvgPool2D`, `BatchNorm1D`, `GroupNorm`, `Embedding`, `LoraLinear`, `SiLU`, and `Sigmoid`.
 
 ---
 

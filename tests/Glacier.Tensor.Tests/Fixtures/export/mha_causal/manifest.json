@@ -1,0 +1,16 @@
+{
+  "model_name": "mha_causal",
+  "dtype": "float32",
+  "input_name": "input",
+  "input_shape": [
+    2,
+    4,
+    8
+  ],
+  "output_shape": [
+    2,
+    4,
+    8
+  ],
+  "seed": 1234
+}

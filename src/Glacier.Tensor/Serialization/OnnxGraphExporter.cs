@@ -165,9 +165,73 @@ public static class OnnxGraphExporter
                 case GRU gru:
                     return EmitGru(gru, inputName, inputShape, prefix);
 
+                case ReLU:
+                {
+                    string outName = NextTensor($"{prefix}_relu");
+                    AddNode("Relu", $"{prefix}_relu", new[] { inputName }, new[] { outName });
+                    return (outName, inputShape, OnnxTensorDataType.Float);
+                }
+
+                case Sigmoid:
+                {
+                    string outName = NextTensor($"{prefix}_sigmoid");
+                    AddNode("Sigmoid", $"{prefix}_sigmoid", new[] { inputName }, new[] { outName });
+                    return (outName, inputShape, OnnxTensorDataType.Float);
+                }
+
+                case SiLU:
+                {
+                    string sigOut = NextTensor($"{prefix}_silu_sig");
+                    string outName = NextTensor($"{prefix}_silu");
+                    AddNode("Sigmoid", $"{prefix}_silu_sig", new[] { inputName }, new[] { sigOut });
+                    AddNode("Mul", $"{prefix}_silu_mul", new[] { inputName, sigOut }, new[] { outName });
+                    return (outName, inputShape, OnnxTensorDataType.Float);
+                }
+
+                case GELU:
+                    return EmitGelu(inputName, inputShape, prefix);
+
                 default:
                     throw new NotSupportedException($"Layer type '{layer.GetType().Name}' is not supported by OnnxGraphExporter.");
             }
+        }
+
+        private (string, Shape8, OnnxTensorDataType) EmitGelu(
+            string inputName,
+            Shape8 inputShape,
+            string prefix)
+        {
+            using var cCoeff = Tensor<float>.FromArray([0.044715f], 1);
+            using var cSqrt2Pi = Tensor<float>.FromArray([0.7978845608f], 1);
+            using var cOne = Tensor<float>.FromArray([1.0f], 1);
+            using var cHalf = Tensor<float>.FromArray([0.5f], 1);
+
+            string coeffName = AddFloatInitializer($"{prefix}.gelu_coeff", cCoeff);
+            string s2pName = AddFloatInitializer($"{prefix}.gelu_s2p", cSqrt2Pi);
+            string oneName = AddFloatInitializer($"{prefix}.gelu_one", cOne);
+            string halfName = AddFloatInitializer($"{prefix}.gelu_half", cHalf);
+
+            string x2 = NextTensor($"{prefix}_x2");
+            string x3 = NextTensor($"{prefix}_x3");
+            string cx3 = NextTensor($"{prefix}_cx3");
+            string inner = NextTensor($"{prefix}_inner");
+            string u = NextTensor($"{prefix}_u");
+            string th = NextTensor($"{prefix}_tanh");
+            string onePlusT = NextTensor($"{prefix}_1pt");
+            string halfX = NextTensor($"{prefix}_hx");
+            string outName = NextTensor($"{prefix}_gelu");
+
+            AddNode("Mul", $"{prefix}_x2", new[] { inputName, inputName }, new[] { x2 });
+            AddNode("Mul", $"{prefix}_x3", new[] { x2, inputName }, new[] { x3 });
+            AddNode("Mul", $"{prefix}_cx3", new[] { x3, coeffName }, new[] { cx3 });
+            AddNode("Add", $"{prefix}_inner", new[] { inputName, cx3 }, new[] { inner });
+            AddNode("Mul", $"{prefix}_u", new[] { inner, s2pName }, new[] { u });
+            AddNode("Tanh", $"{prefix}_tanh", new[] { u }, new[] { th });
+            AddNode("Add", $"{prefix}_1pt", new[] { oneName, th }, new[] { onePlusT });
+            AddNode("Mul", $"{prefix}_hx", new[] { inputName, halfName }, new[] { halfX });
+            AddNode("Mul", $"{prefix}_gelu", new[] { halfX, onePlusT }, new[] { outName });
+
+            return (outName, inputShape, OnnxTensorDataType.Float);
         }
 
         private (string, Shape8, OnnxTensorDataType) EmitLinear(
@@ -514,6 +578,7 @@ public static class OnnxGraphExporter
 
             string rawScores = NextTensor($"{prefix}_scores");
             string scaledScores = NextTensor($"{prefix}_scaled");
+            string scoresForSoftmax = scaledScores;
             string probs = NextTensor($"{prefix}_probs");
             string ctx = NextTensor($"{prefix}_ctx");
             string ctxTr = NextTensor($"{prefix}_ctx_tr");
@@ -521,7 +586,24 @@ public static class OnnxGraphExporter
 
             AddNode("MatMul", $"{prefix}_qk", new[] { qH, kHT }, new[] { rawScores });
             AddNode("Mul", $"{prefix}_scale_scores", new[] { rawScores, scaleName }, new[] { scaledScores });
-            AddNode("Softmax", $"{prefix}_softmax", new[] { scaledScores }, new[] { probs }, AttrInt("axis", -1));
+
+            if (mha.IsCausal)
+            {
+                using var maskT = new Tensor<float>(1, 1, seqLen, seqLen);
+                var maskSpan = maskT.AsSpan();
+                for (int qi = 0; qi < seqLen; qi++)
+                {
+                    for (int ki = 0; ki < seqLen; ki++)
+                    {
+                        maskSpan[qi * seqLen + ki] = ki > qi ? -1e9f : 0.0f;
+                    }
+                }
+                string maskName = AddFloatInitializer($"{prefix}.causal_mask", maskT);
+                scoresForSoftmax = NextTensor($"{prefix}_masked");
+                AddNode("Add", $"{prefix}_causal_add", new[] { scaledScores, maskName }, new[] { scoresForSoftmax });
+            }
+
+            AddNode("Softmax", $"{prefix}_softmax", new[] { scoresForSoftmax }, new[] { probs }, AttrInt("axis", -1));
             AddNode("MatMul", $"{prefix}_pv", new[] { probs, vH }, new[] { ctx });
             AddNode("Transpose", $"{prefix}_ctx_tr", new[] { ctx }, new[] { ctxTr }, AttrInts("perm", 0, 2, 1, 3));
             AddNode("Reshape", $"{prefix}_ctx_merge", new[] { ctxTr, shape3dName }, new[] { ctx3 });

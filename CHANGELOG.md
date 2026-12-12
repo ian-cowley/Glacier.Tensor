@@ -1,5 +1,10 @@
 # Changelog
 
+## v1.4.1
+
+- **Activation Layers & ONNX Export Conformance (`Glacier.Tensor.Layers`, `Glacier.Tensor.Serialization`):** Added `ReLU`, `GELU`, `SiLU`, and `Sigmoid` `ILayer` wrappers and wired them into `OnnxGraphExporter` (with Opset-18 tanh-GELU subgraph emission and causal `MultiHeadAttention` mask emission).
+- **Verified `onnxruntime` Round-Trip Conformance:** Validated `mlp_linear_gelu`, `cnn_conv_bn_relu_pool`, `mha`, `mha_causal`, `lstm`, and `gru_layernorm` with `onnx.checker.check_model` and `onnxruntime 1.32.0` (`MaxAbsDiff <= 7.153e-7`).
+
 ## v1.4.0
 
 - **Vision, Audio & Signal Layers (`Glacier.Tensor.Layers`):** Added `Conv1D`, `Conv2D` (`im2col` + GEMM via `ConvKernels`), `DepthwiseConv2D`, `ConvTranspose2D`, `MaxPool2D`, `AvgPool2D`, `BatchNorm1D`, `BatchNorm2D` (train/eval modes with running statistics), and `GroupNorm` with full `AutogradTape` forward and backward passes.

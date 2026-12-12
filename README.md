@@ -92,7 +92,22 @@ Measured on an AMD Ryzen AI 9 HX 370 (`.NET 10.0.15`, Windows 11) with NVIDIA Ge
 | **`LSTM` Fwd+Bwd `[4,24,64]->128`** | CPU (`DeepLearningBenchmarks`, ShortRun) | `2.857 ms` | `130.74 KB` alloc |
 | **`SafeTensorsSerializer` Round-Trip (`MHA`)** | CPU (`DeepLearningBenchmarks`, ShortRun) | `0.267 ms` | `1,260 KB` alloc |
 
-See [docs/benchmarks.md](docs/benchmarks.md) for full BenchmarkDotNet results, copied vs. resident GPU numbers, and Qwen 2.5 7B LoRA step latencies.
+### ONNX Export Conformance (`onnx.checker` + `onnxruntime 1.32.0`)
+
+Verified with `tests/Glacier.Tensor.Tests/Fixtures/check_onnx_export.py` against `onnx 1.23.2` and `onnxruntime 1.32.0`:
+
+| Model | Verified Layers | Max Abs Diff | Max Rel Diff | Status |
+| :--- | :--- | ---: | ---: | :---: |
+| **`mlp_linear_gelu`** | `Sequential`, `Linear`, `GELU` | `5.960e-08` | `4.449e-06` | **PASS** |
+| **`cnn_conv_bn_relu_pool`** | `Conv2D`, `BatchNorm2D`, `ReLU`, `MaxPool2D` | `7.153e-07` | `6.610e-06` | **PASS** |
+| **`mha`** / **`mha_causal`** | `MultiHeadAttention` (standard & causal) | `2.384e-07` | `6.556e-06` | **PASS** |
+| **`lstm`** | `LSTM` | `5.960e-08` | `2.254e-07` | **PASS** |
+| **`gru_layernorm`** | `GRU`, `LayerNorm` | `3.576e-07` | `1.335e-06` | **PASS** |
+
+> [!NOTE]
+> `Conv1D`, `DepthwiseConv2D`, `ConvTranspose2D`, `AvgPool2D`, `BatchNorm1D`, `GroupNorm`, `Embedding`, `LoraLinear`, `SiLU`, and `Sigmoid` ONNX export paths are experimental — not yet validated against `onnxruntime`.
+
+See [docs/benchmarks.md](docs/benchmarks.md) for full BenchmarkDotNet results, ONNX conformance details, copied vs. resident GPU numbers, and Qwen 2.5 7B LoRA step latencies.
 
 ## Documentation
 

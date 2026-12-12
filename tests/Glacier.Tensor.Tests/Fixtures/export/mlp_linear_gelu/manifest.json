@@ -1,0 +1,14 @@
+{
+  "model_name": "mlp_linear_gelu",
+  "dtype": "float32",
+  "input_name": "input",
+  "input_shape": [
+    2,
+    6
+  ],
+  "output_shape": [
+    2,
+    4
+  ],
+  "seed": 1234
+}

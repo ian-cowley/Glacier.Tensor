@@ -1,0 +1,16 @@
+{
+  "model_name": "lstm",
+  "dtype": "float32",
+  "input_name": "input",
+  "input_shape": [
+    2,
+    3,
+    5
+  ],
+  "output_shape": [
+    2,
+    3,
+    4
+  ],
+  "seed": 1234
+}
