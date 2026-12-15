@@ -1,7 +1,15 @@
 using System;
 using System.Diagnostics;
+using Glacier.Gpu.Common;
+using Glacier.Gpu.Drivers;
+using Glacier.Gpu.Engines;
+using Glacier.Gpu.Factory;
+using Glacier.Tensor.Autograd;
 using Glacier.Tensor.Compute;
 using Glacier.Tensor.Core;
+using Glacier.Tensor.Layers;
+using Glacier.Tensor.Losses;
+using Glacier.Tensor.Optimizers;
 
 namespace Glacier.Tensor.Benchmarks;
 
@@ -300,5 +308,225 @@ public static class GpuBenchmarks
                 $"Native DGEMM: {nativeMs,6:F2} ms ({nativeGflops,5:F1} GF, Copy {nativeCopyMs,6:F2} ms) | " +
                 $"Ozaki INT8: {ozMs,6:F2} ms ({ozGflops,6:F1} GF, {nativeMs / ozMs:F1}x vs DGEMM, {cpuMs / ozMs:F1}x vs CPU, Copy {ozCopyMs,6:F2} ms) | frobRel={frobRel:E2}");
         }
+    }
+
+    public static void RunV2Benchmarks()
+    {
+        Console.ForegroundColor = ConsoleColor.Cyan;
+        Console.WriteLine("\n================================================================================");
+        Console.WriteLine("  GLACIER.TENSOR v2.0.0: MULTI-BACKEND RESIDENT, FP16/BF16, FLASHATTENTION, CKPT");
+        Console.WriteLine("================================================================================");
+        Console.ResetColor();
+
+        const int gemmSize = 1024;
+        double gemmFlops = 2.0 * gemmSize * gemmSize * gemmSize;
+        using var aHost = TensorFloatExtensions.RandomUniform([gemmSize, gemmSize], -1f, 1f, seed: 41);
+        using var bHost = TensorFloatExtensions.RandomUniform([gemmSize, gemmSize], -1f, 1f, seed: 42);
+        using var aHalf = aHost.ToHalf();
+        using var bHalf = bHost.ToHalf();
+        using var aBf = aHost.ToBFloat16();
+        using var bBf = bHost.ToBFloat16();
+
+        Console.WriteLine($"\n--- 1. Multi-Backend Resident Float32 GEMM ({gemmSize}x{gemmSize}) ---");
+        if (GpuEngineFactory.TryCreateNvidiaEngine() is { } cudaEng)
+        {
+            using (cudaEng) MeasureResidentFloatGemm("CUDA (RTX 4060)", cudaEng, aHost, bHost, gemmFlops);
+        }
+        if (HipDriver.IsAvailable())
+        {
+            using var hipEng = new AmdRdnaEngine();
+            hipEng.Initialize();
+            MeasureResidentFloatGemm($"AMD HIP ({hipEng.DeviceInfo.DeviceName})", hipEng, aHost, bHost, gemmFlops);
+        }
+        if (GpuEngineFactory.TryCreateVulkanEngine() is { } vkEng)
+        {
+            using (vkEng) MeasureResidentFloatGemm($"Vulkan ({vkEng.DeviceInfo.DeviceName})", vkEng, aHost, bHost, gemmFlops);
+        }
+        if (OperatingSystem.IsWindows() && D3D12GemmKernel.IsSupported && GpuEngineFactory.TryCreateD3D12Engine() is { } d3dEng)
+        {
+            using (d3dEng) MeasureResidentFloatGemm($"D3D12 ({d3dEng.DeviceInfo.DeviceName})", d3dEng, aHost, bHost, gemmFlops);
+        }
+
+        Console.WriteLine($"\n--- 2. Native Mixed-Precision Resident GEMM ({gemmSize}x{gemmSize}) ---");
+        if (GpuAccelerator.HasNvidiaGpu)
+        {
+            MeasureMixedResidentGemm("CUDA FP16 -> FP16", aHalf, bHalf, isCuda: true, isHalf: true, gemmFlops);
+            MeasureMixedResidentGemm("CUDA BF16 -> BF16", aBf, bBf, isCuda: true, isHalf: false, gemmFlops);
+        }
+        if (HipDriver.IsAvailable())
+        {
+            MeasureMixedResidentGemm("AMD HIP FP16 -> FP16", aHalf, bHalf, isCuda: false, isHalf: true, gemmFlops);
+            MeasureMixedResidentGemm("AMD HIP BF16 -> BF16", aBf, bBf, isCuda: false, isHalf: false, gemmFlops);
+        }
+
+        Console.WriteLine("\n--- 3. Fused FlashAttention-Style Scaled Dot-Product Attention ([2, 8, 512, 64], causal) ---");
+        using var q = TensorFloatExtensions.RandomUniform([2, 8, 512, 64], -0.5f, 0.5f, seed: 51);
+        using var k = TensorFloatExtensions.RandomUniform([2, 8, 512, 64], -0.5f, 0.5f, seed: 52);
+        using var v = TensorFloatExtensions.RandomUniform([2, 8, 512, 64], -0.5f, 0.5f, seed: 53);
+        using var oCpu = new Tensor<float>(2, 8, 512, 64);
+
+        FlashAttentionKernels.Forward(q, k, v, oCpu, isCausal: true, target: GpuTarget.Cpu);
+        var swAttn = Stopwatch.StartNew();
+        const int attnCpuIters = 5;
+        for (int i = 0; i < attnCpuIters; i++)
+        {
+            FlashAttentionKernels.Forward(q, k, v, oCpu, isCausal: true, target: GpuTarget.Cpu);
+        }
+        swAttn.Stop();
+        Console.WriteLine($"  CPU SIMD Tiled Online-Softmax : {swAttn.Elapsed.TotalMilliseconds / attnCpuIters,7:F2} ms");
+
+        if (GpuAccelerator.HasNvidiaGpu)
+        {
+            using var dq = DeviceResidentTensor<float>.AllocateCuda(q.Shape.AsSpan());
+            using var dk = DeviceResidentTensor<float>.AllocateCuda(k.Shape.AsSpan());
+            using var dv = DeviceResidentTensor<float>.AllocateCuda(v.Shape.AsSpan());
+            using var dOut = DeviceResidentTensor<float>.AllocateCuda(q.Shape.AsSpan());
+            dq.CopyFrom(q);
+            dk.CopyFrom(k);
+            dv.CopyFrom(v);
+            dq.ScaledDotProductAttention(dk, dv, isCausal: true, destination: dOut);
+            dOut.Synchronize();
+
+            swAttn.Restart();
+            const int gpuIters = 25;
+            for (int i = 0; i < gpuIters; i++)
+            {
+                dq.ScaledDotProductAttention(dk, dv, isCausal: true, destination: dOut);
+            }
+            dOut.Synchronize();
+            swAttn.Stop();
+            Console.WriteLine($"  CUDA Resident FlashAttention  : {swAttn.Elapsed.TotalMilliseconds / gpuIters,7:F3} ms");
+        }
+
+        if (HipDriver.IsAvailable())
+        {
+            using var dq = DeviceResidentTensor<float>.AllocateHip(q.Shape.AsSpan());
+            using var dk = DeviceResidentTensor<float>.AllocateHip(k.Shape.AsSpan());
+            using var dv = DeviceResidentTensor<float>.AllocateHip(v.Shape.AsSpan());
+            using var dOut = DeviceResidentTensor<float>.AllocateHip(q.Shape.AsSpan());
+            dq.CopyFrom(q);
+            dk.CopyFrom(k);
+            dv.CopyFrom(v);
+            dq.ScaledDotProductAttention(dk, dv, isCausal: true, destination: dOut);
+            dOut.Synchronize();
+
+            swAttn.Restart();
+            const int gpuIters = 25;
+            for (int i = 0; i < gpuIters; i++)
+            {
+                dq.ScaledDotProductAttention(dk, dv, isCausal: true, destination: dOut);
+            }
+            dOut.Synchronize();
+            swAttn.Stop();
+            Console.WriteLine($"  AMD HIP Resident FlashAttn    : {swAttn.Elapsed.TotalMilliseconds / gpuIters,7:F3} ms");
+        }
+
+        Console.WriteLine("\n--- 4. AutogradTape.Reset() & CheckpointScope Step Benchmark (64x128->256->16, 50 steps) ---");
+        using var xMlp = TensorFloatExtensions.RandomUniform([64, 128], -1f, 1f, seed: 61);
+        using var targetMlp = Tensor<float>.Zeros(64, 16);
+        for (int i = 0; i < 64; i++) targetMlp[i, i % 16] = 1.0f;
+        using var l1 = new Linear(128, 256, seed: 62);
+        using var norm = new LayerNorm(256);
+        using var l2 = new Linear(256, 16, seed: 63);
+        using var seq = new Sequential(l1, norm, new GELU(), l2);
+        var modelParams = new[] { l1.Weight, l1.Bias, norm.Gamma, norm.Beta, l2.Weight, l2.Bias };
+        using var opt = new AdamW(modelParams, lr: 1e-3f);
+        using var reusableTape = new AutogradTape();
+
+        for (int w = 0; w < 3; w++)
+        {
+            opt.ZeroGrad();
+            reusableTape.Reset();
+            using var h = CheckpointScope.Run(seq, xMlp);
+            var (_, lt) = LossFunctions.CrossEntropy(h, targetMlp);
+            using (lt) reusableTape.Backward(lt);
+            opt.Step();
+        }
+
+        long bwdAlloc = 0;
+        var swStep = Stopwatch.StartNew();
+        const int ckptSteps = 50;
+        for (int s = 0; s < ckptSteps; s++)
+        {
+            opt.ZeroGrad();
+            reusableTape.Reset();
+            using var h = CheckpointScope.Run(seq, xMlp);
+            var (_, lt) = LossFunctions.CrossEntropy(h, targetMlp);
+            using (lt)
+            {
+                long a0 = GC.GetAllocatedBytesForCurrentThread();
+                reusableTape.Backward(lt);
+                bwdAlloc += GC.GetAllocatedBytesForCurrentThread() - a0;
+            }
+            opt.Step();
+        }
+        swStep.Stop();
+        Console.WriteLine($"  Checkpoint + Tape.Reset (50 steps): {swStep.Elapsed.TotalMilliseconds / ckptSteps:F3} ms/step | Backward Alloc: {bwdAlloc / ckptSteps} B/step");
+    }
+
+    private static void MeasureResidentFloatGemm(string label, IGpuEngine engine, Tensor<float> aHost, Tensor<float> bHost, double flops)
+    {
+        using var aDev = DeviceResidentTensor<float>.FromHost(aHost, engine);
+        using var bDev = DeviceResidentTensor<float>.FromHost(bHost, engine);
+        using var cDev = DeviceResidentTensor<float>.Allocate(engine, aHost.Shape[0], bHost.Shape[1]);
+        aDev.MatMul(bDev, cDev);
+        cDev.Synchronize();
+
+        const int iters = 15;
+        var sw = Stopwatch.StartNew();
+        for (int i = 0; i < iters; i++)
+        {
+            aDev.MatMul(bDev, cDev);
+        }
+        cDev.Synchronize();
+        sw.Stop();
+        double ms = sw.Elapsed.TotalMilliseconds / iters;
+        double gflops = flops / (ms * 1e6);
+        Console.WriteLine($"  {label,-40}: {ms,7:F3} ms | {gflops,8:F1} GFLOPS");
+    }
+
+    private static void MeasureMixedResidentGemm<T>(string label, Tensor<T> aHost, Tensor<T> bHost, bool isCuda, bool isHalf, double flops) where T : unmanaged
+    {
+        if (typeof(T) == typeof(Half))
+        {
+            var ah = (Tensor<Half>)(object)aHost;
+            var bh = (Tensor<Half>)(object)bHost;
+            using var aDev = isCuda ? DeviceResidentTensor<Half>.AllocateCuda(ah.Shape.AsSpan()) : DeviceResidentTensor<Half>.AllocateHip(ah.Shape.AsSpan());
+            using var bDev = isCuda ? DeviceResidentTensor<Half>.AllocateCuda(bh.Shape.AsSpan()) : DeviceResidentTensor<Half>.AllocateHip(bh.Shape.AsSpan());
+            using var cDev = isCuda ? DeviceResidentTensor<Half>.AllocateCuda(ah.Shape[0], bh.Shape[1]) : DeviceResidentTensor<Half>.AllocateHip(ah.Shape[0], bh.Shape[1]);
+            aDev.CopyFrom(ah);
+            bDev.CopyFrom(bh);
+            aDev.MatMul(bDev, cDev);
+            cDev.Synchronize();
+
+            const int iters = 20;
+            var sw = Stopwatch.StartNew();
+            for (int i = 0; i < iters; i++) aDev.MatMul(bDev, cDev);
+            cDev.Synchronize();
+            sw.Stop();
+            double ms = sw.Elapsed.TotalMilliseconds / iters;
+            Console.WriteLine($"  {label,-40}: {ms,7:F3} ms | {flops / (ms * 1e6),8:F1} GFLOPS");
+        }
+        else if (typeof(T) == typeof(BFloat16))
+        {
+            var ab = (Tensor<BFloat16>)(object)aHost;
+            var bb = (Tensor<BFloat16>)(object)bHost;
+            using var aDev = isCuda ? DeviceResidentTensor<BFloat16>.AllocateCuda(ab.Shape.AsSpan()) : DeviceResidentTensor<BFloat16>.AllocateHip(ab.Shape.AsSpan());
+            using var bDev = isCuda ? DeviceResidentTensor<BFloat16>.AllocateCuda(bb.Shape.AsSpan()) : DeviceResidentTensor<BFloat16>.AllocateHip(bb.Shape.AsSpan());
+            using var cDev = isCuda ? DeviceResidentTensor<BFloat16>.AllocateCuda(ab.Shape[0], bb.Shape[1]) : DeviceResidentTensor<BFloat16>.AllocateHip(ab.Shape[0], bb.Shape[1]);
+            aDev.CopyFrom(ab);
+            bDev.CopyFrom(bb);
+            aDev.MatMul(bDev, cDev);
+            cDev.Synchronize();
+
+            const int iters = 20;
+            var sw = Stopwatch.StartNew();
+            for (int i = 0; i < iters; i++) aDev.MatMul(bDev, cDev);
+            cDev.Synchronize();
+            sw.Stop();
+            double ms = sw.Elapsed.TotalMilliseconds / iters;
+            Console.WriteLine($"  {label,-40}: {ms,7:F3} ms | {flops / (ms * 1e6),8:F1} GFLOPS");
+        }
+        _ = isHalf;
     }
 }

@@ -6,11 +6,13 @@
 namespace Glacier.Tensor.Core;
 
 using System;
+using System.Buffers;
 using System.Runtime.CompilerServices;
 using System.Runtime.Versioning;
 using System.Threading;
 using Glacier.Gpu.Common;
 using Glacier.Gpu.Drivers;
+using Glacier.Gpu.Engines;
 using Glacier.Tensor.Compute;
 using Vortice.Direct3D12;
 
@@ -69,6 +71,9 @@ public sealed unsafe class DeviceResidentTensor<T> : IDisposable where T : unman
 
     /// <summary>Gets the hardware GPU classification type.</summary>
     public GpuDeviceType DeviceType => _buffer.DeviceType;
+
+    /// <summary>Gets the native GPU API backend owning this tensor.</summary>
+    public GpuBackendKind BackendKind => _buffer.BackendKind;
 
     /// <summary>Gets the raw device pointer adjusted for element offset.</summary>
     public IntPtr DevicePointer
@@ -137,7 +142,7 @@ public sealed unsafe class DeviceResidentTensor<T> : IDisposable where T : unman
 
     /// <summary>
     /// Allocates an uninitialized device-resident tensor in GPU VRAM with zero host memory overhead.
-    /// Automatically selects the active hardware backend (CUDA on NVIDIA, Direct3D 12 on Windows).
+    /// Automatically selects the active hardware backend (CUDA, Windows Direct3D 12, AMD ROCm/HIP, or Vulkan 1.3).
     /// </summary>
     public static DeviceResidentTensor<T> Allocate(params ReadOnlySpan<int> shape)
     {
@@ -154,11 +159,32 @@ public sealed unsafe class DeviceResidentTensor<T> : IDisposable where T : unman
         {
             buffer = GpuBuffer<T>.AllocateD3D12(D3D12GemmKernel.Device, elemCount, ResourceFlags.AllowUnorderedAccess);
         }
+        else if (HipDriver.IsAvailable() && GpuAccelerator.TryGetHipEngine() is { } hipEngine)
+        {
+            buffer = GpuBuffer<T>.AllocateHip(hipEngine, elemCount);
+        }
+        else if (GpuAccelerator.TryGetVulkanEngine() is { } vkEngine)
+        {
+            buffer = GpuBuffer<T>.AllocateVulkan(vkEngine, elemCount);
+        }
         else
         {
-            throw new PlatformNotSupportedException("No supported GPU device runtime (CUDA or Direct3D 12) available for resident tensor allocation.");
+            throw new PlatformNotSupportedException("No supported GPU device runtime (CUDA, Direct3D 12, AMD HIP, or Vulkan) available for resident tensor allocation.");
         }
 
+        return new DeviceResidentTensor<T>(buffer, sh, strides, 0);
+    }
+
+    /// <summary>
+    /// Polymorphically allocates an uninitialized device-resident tensor on any initialized <see cref="IGpuEngine"/>
+    /// (CUDA, AMD ROCm/HIP, Vulkan, Direct3D 12, Metal, or Heterogeneous).
+    /// </summary>
+    public static DeviceResidentTensor<T> Allocate(IGpuEngine engine, params ReadOnlySpan<int> shape)
+    {
+        ArgumentNullException.ThrowIfNull(engine);
+        var sh = new Shape8(shape);
+        var strides = Strides8.ComputeContiguous(sh);
+        var buffer = GpuBuffer<T>.Allocate(engine, checked((int)sh.ElementCount));
         return new DeviceResidentTensor<T>(buffer, sh, strides, 0);
     }
 
@@ -167,10 +193,67 @@ public sealed unsafe class DeviceResidentTensor<T> : IDisposable where T : unman
     /// </summary>
     public static DeviceResidentTensor<T> AllocateCuda(params ReadOnlySpan<int> shape)
     {
+        if (!CuDriver.IsAvailable())
+            throw new PlatformNotSupportedException("NVIDIA CUDA driver is unavailable.");
         GpuAccelerator.BindNvidiaContext();
         var sh = new Shape8(shape);
         var strides = Strides8.ComputeContiguous(sh);
         var buffer = GpuBuffer<T>.AllocateCuda(checked((int)sh.ElementCount));
+        return new DeviceResidentTensor<T>(buffer, sh, strides, 0);
+    }
+
+    /// <summary>
+    /// Allocates an uninitialized device-resident tensor in AMD ROCm/HIP device memory.
+    /// </summary>
+    public static DeviceResidentTensor<T> AllocateHip(params ReadOnlySpan<int> shape)
+    {
+        if (!HipDriver.IsAvailable())
+            throw new PlatformNotSupportedException("AMD HIP driver is unavailable.");
+
+        var sh = new Shape8(shape);
+        var strides = Strides8.ComputeContiguous(sh);
+        int elemCount = checked((int)sh.ElementCount);
+        GpuBuffer<T> buffer = GpuAccelerator.TryGetHipEngine() is { } hipEngine
+            ? GpuBuffer<T>.AllocateHip(hipEngine, elemCount)
+            : GpuBuffer<T>.AllocateHip(elemCount);
+        return new DeviceResidentTensor<T>(buffer, sh, strides, 0);
+    }
+
+    /// <summary>
+    /// Allocates an uninitialized device-resident tensor on an initialized <see cref="AmdRdnaEngine"/>.
+    /// </summary>
+    public static DeviceResidentTensor<T> AllocateHip(AmdRdnaEngine engine, params ReadOnlySpan<int> shape)
+    {
+        ArgumentNullException.ThrowIfNull(engine);
+        var sh = new Shape8(shape);
+        var strides = Strides8.ComputeContiguous(sh);
+        var buffer = GpuBuffer<T>.AllocateHip(engine, checked((int)sh.ElementCount));
+        return new DeviceResidentTensor<T>(buffer, sh, strides, 0);
+    }
+
+    /// <summary>
+    /// Allocates an uninitialized device-resident tensor on the default Vulkan compute device.
+    /// </summary>
+    public static DeviceResidentTensor<T> AllocateVulkan(params ReadOnlySpan<int> shape)
+    {
+        if (GpuAccelerator.TryGetVulkanEngine() is not { } vkEngine)
+            throw new PlatformNotSupportedException("Vulkan compute device is unavailable.");
+
+        var sh = new Shape8(shape);
+        var strides = Strides8.ComputeContiguous(sh);
+        var buffer = GpuBuffer<T>.AllocateVulkan(vkEngine, checked((int)sh.ElementCount));
+        return new DeviceResidentTensor<T>(buffer, sh, strides, 0);
+    }
+
+    /// <summary>
+    /// Allocates an uninitialized device-resident tensor on an initialized <see cref="VulkanEngine"/>.
+    /// </summary>
+    public static DeviceResidentTensor<T> AllocateVulkan(VulkanEngine engine, params ReadOnlySpan<int> shape)
+    {
+        ArgumentNullException.ThrowIfNull(engine);
+        var sh = new Shape8(shape);
+        var strides = Strides8.ComputeContiguous(sh);
+        var buffer = GpuBuffer<T>.AllocateVulkan(engine, checked((int)sh.ElementCount));
         return new DeviceResidentTensor<T>(buffer, sh, strides, 0);
     }
 
@@ -191,6 +274,48 @@ public sealed unsafe class DeviceResidentTensor<T> : IDisposable where T : unman
         => AllocateD3D12(device, shape.AsSpan(), ResourceFlags.AllowUnorderedAccess);
 
     /// <summary>
+    /// Allocates an uninitialized device-resident tensor on an initialized <see cref="D3D12ComputeEngine"/>.
+    /// </summary>
+    [SupportedOSPlatform("windows")]
+    public static DeviceResidentTensor<T> AllocateD3D12(D3D12ComputeEngine engine, params ReadOnlySpan<int> shape)
+    {
+        ArgumentNullException.ThrowIfNull(engine);
+        var sh = new Shape8(shape);
+        var strides = Strides8.ComputeContiguous(sh);
+        var buffer = GpuBuffer<T>.AllocateD3D12(engine, checked((int)sh.ElementCount));
+        return new DeviceResidentTensor<T>(buffer, sh, strides, 0);
+    }
+
+    internal static DeviceResidentTensor<T> AllocateLike<TOther>(GpuBuffer<TOther> template, params ReadOnlySpan<int> shape)
+        where TOther : unmanaged
+    {
+        ArgumentNullException.ThrowIfNull(template);
+        var sh = new Shape8(shape);
+        var strides = Strides8.ComputeContiguous(sh);
+        int elemCount = checked((int)sh.ElementCount);
+
+        GpuBuffer<T> buffer = template.BackendKind switch
+        {
+            GpuBackendKind.Cuda => GpuBuffer<T>.AllocateCuda(elemCount),
+            GpuBackendKind.Hip => GpuAccelerator.TryGetHipEngine() is { } hipEngine && hipEngine.DeviceOrdinal == template.DeviceOrdinal
+                ? GpuBuffer<T>.AllocateHip(hipEngine, elemCount)
+                : GpuBuffer<T>.AllocateHip(elemCount, template.DeviceOrdinal),
+            GpuBackendKind.Vulkan when template.UnderlyingResource is VulkanDeviceBuffer vkBuf
+                => GpuBuffer<T>.AllocateVulkan(vkBuf.Context, elemCount),
+            GpuBackendKind.Vulkan when GpuAccelerator.TryGetVulkanEngine() is { } vkEngine
+                => GpuBuffer<T>.AllocateVulkan(vkEngine, elemCount),
+            GpuBackendKind.D3D12 when OperatingSystem.IsWindows() && template.UnderlyingResource is ID3D12Resource d3dRes &&
+                D3D12GemmKernel.ResolveDeviceForResource(d3dRes) is { } resDev
+                => GpuBuffer<T>.AllocateD3D12(resDev, elemCount, ResourceFlags.AllowUnorderedAccess),
+            GpuBackendKind.D3D12 when OperatingSystem.IsWindows() && D3D12GemmKernel.Device != null
+                => GpuBuffer<T>.AllocateD3D12(D3D12GemmKernel.Device, elemCount, ResourceFlags.AllowUnorderedAccess),
+            _ => throw new NotSupportedException($"Cannot allocate matching resident tensor for backend '{template.BackendKind}'.")
+        };
+
+        return new DeviceResidentTensor<T>(buffer, sh, strides, 0);
+    }
+
+    /// <summary>
     /// Allocates device VRAM and uploads host data in a single decoupled operation.
     /// </summary>
     public static DeviceResidentTensor<T> Upload(ReadOnlySpan<T> hostData, params ReadOnlySpan<int> shape)
@@ -198,6 +323,24 @@ public sealed unsafe class DeviceResidentTensor<T> : IDisposable where T : unman
         var tensor = Allocate(shape);
         tensor._buffer.CopyFromHost(hostData);
         return tensor;
+    }
+
+    /// <summary>
+    /// Allocates device VRAM on <paramref name="engine"/> and uploads host data.
+    /// </summary>
+    public static DeviceResidentTensor<T> Upload(ReadOnlySpan<T> hostData, IGpuEngine engine, params ReadOnlySpan<int> shape)
+    {
+        var tensor = Allocate(engine, shape);
+        try
+        {
+            tensor._buffer.CopyFromHost(hostData);
+            return tensor;
+        }
+        catch
+        {
+            tensor.Dispose();
+            throw;
+        }
     }
 
     /// <summary>
@@ -212,6 +355,113 @@ public sealed unsafe class DeviceResidentTensor<T> : IDisposable where T : unman
         var tensor = Allocate(hostTensor.Shape.AsSpan());
         tensor._buffer.CopyFromHost(hostTensor.AsSpan(), stream);
         return tensor;
+    }
+
+    /// <summary>
+    /// Converts a host <see cref="Tensor{T}"/> into a device-resident tensor on <paramref name="engine"/>.
+    /// </summary>
+    public static DeviceResidentTensor<T> FromHost(Tensor<T> hostTensor, IGpuEngine engine, IntPtr stream = default)
+    {
+        ArgumentNullException.ThrowIfNull(hostTensor, nameof(hostTensor));
+        ArgumentNullException.ThrowIfNull(engine, nameof(engine));
+        if (!hostTensor.IsContiguous)
+            throw new InvalidOperationException("Device resident tensors require contiguous source data for direct upload.");
+
+        var tensor = Allocate(engine, hostTensor.Shape.AsSpan());
+        try
+        {
+            tensor._buffer.CopyFromHost(hostTensor.AsSpan(), stream);
+            return tensor;
+        }
+        catch
+        {
+            tensor.Dispose();
+            throw;
+        }
+    }
+
+    /// <summary>
+    /// Uploads host tensor contents into this contiguous device-resident tensor in place.
+    /// </summary>
+    public void CopyFrom(Tensor<T> source, IntPtr stream = default)
+    {
+        ObjectDisposedException.ThrowIf(IsDisposed, this);
+        ObjectDisposedException.ThrowIf(_buffer.IsDisposed, _buffer);
+        ArgumentNullException.ThrowIfNull(source);
+        if (!source.IsContiguous)
+            throw new InvalidOperationException("Source tensor must be contiguous for direct device upload.");
+        CopyFrom(source.AsSpan(), stream);
+    }
+
+    /// <summary>
+    /// Uploads host span data into this contiguous device-resident tensor in place.
+    /// </summary>
+    public void CopyFrom(ReadOnlySpan<T> hostData, IntPtr stream = default)
+    {
+        ObjectDisposedException.ThrowIf(IsDisposed, this);
+        ObjectDisposedException.ThrowIf(_buffer.IsDisposed, _buffer);
+        if (!_isContiguous)
+            throw new InvalidOperationException("In-place CopyFrom requires a contiguous device-resident tensor view.");
+        if (hostData.Length != ElementCount)
+            throw new ArgumentException($"Host span length ({hostData.Length}) does not match device tensor element count ({ElementCount}).");
+
+        if (ElementCount == 0) return;
+        _buffer.CopyFromHost(hostData, checked((int)_elementOffset), stream);
+    }
+
+    /// <summary>
+    /// Performs a GPU-to-GPU copy from this contiguous device-resident tensor into <paramref name="destination"/>.
+    /// </summary>
+    public void CopyTo(DeviceResidentTensor<T> destination, IntPtr stream = default)
+    {
+        ObjectDisposedException.ThrowIf(IsDisposed, this);
+        ObjectDisposedException.ThrowIf(_buffer.IsDisposed, _buffer);
+        ArgumentNullException.ThrowIfNull(destination);
+        ObjectDisposedException.ThrowIf(destination.IsDisposed, destination);
+        ObjectDisposedException.ThrowIf(destination._buffer.IsDisposed, destination._buffer);
+
+        if (destination.ElementCount != ElementCount)
+            throw new ArgumentException($"Destination element count ({destination.ElementCount}) does not match source element count ({ElementCount}).");
+        if (!_isContiguous || !destination._isContiguous)
+            throw new InvalidOperationException("Device-to-device CopyTo requires contiguous source and destination tensor views.");
+
+        if (ElementCount == 0) return;
+        int count = checked((int)ElementCount);
+        if (_buffer.BackendKind == destination._buffer.BackendKind &&
+            _buffer.DeviceType == destination._buffer.DeviceType &&
+            _buffer.DeviceOrdinal == destination._buffer.DeviceOrdinal)
+        {
+            destination._buffer.CopyFromDevice(
+                _buffer,
+                srcElementOffset: checked((int)_elementOffset),
+                dstElementOffset: checked((int)destination._elementOffset),
+                elementCount: count,
+                stream: stream);
+            return;
+        }
+
+        // Cross-backend or cross-device transfer via pooled host staging.
+        T[] staged = ArrayPool<T>.Shared.Rent(count);
+        try
+        {
+            var span = staged.AsSpan(0, count);
+            _buffer.CopyToHost(span, checked((int)_elementOffset), stream);
+            DeviceSync.WaitForBuffer(_buffer, stream);
+            destination._buffer.CopyFromHost(span, checked((int)destination._elementOffset), stream);
+        }
+        finally
+        {
+            ArrayPool<T>.Shared.Return(staged);
+        }
+    }
+
+    /// <summary>
+    /// Blocks until all pending transfers or compute operations on this tensor's buffer complete.
+    /// </summary>
+    public void Synchronize(IntPtr stream = default)
+    {
+        ObjectDisposedException.ThrowIf(IsDisposed, this);
+        DeviceSync.WaitForBuffer(_buffer, stream);
     }
 
     /// <summary>
@@ -238,24 +488,6 @@ public sealed unsafe class DeviceResidentTensor<T> : IDisposable where T : unman
             return;
         }
 
-        if (_buffer.DeviceType != GpuDeviceType.NvidiaDiscrete)
-        {
-            throw new NotSupportedException($"Direct host download for sliced or offset views is not supported for device type {_buffer.DeviceType}.");
-        }
-
-        if (!CuDriver.IsAvailable())
-        {
-            throw new PlatformNotSupportedException("NVIDIA CUDA driver is unavailable.");
-        }
-
-        GpuBuffer<T>.EnsureCudaContext();
-
-        IntPtr baseDevPtr = _buffer.DevicePointer;
-        if (baseDevPtr == IntPtr.Zero)
-        {
-            throw new InvalidOperationException("Underlying CUDA device pointer is null.");
-        }
-
         Span<T> dstSpan = destination.AsSpan();
         if (_isContiguous)
         {
@@ -264,11 +496,7 @@ public sealed unsafe class DeviceResidentTensor<T> : IDisposable where T : unman
                 throw new ArgumentOutOfRangeException(nameof(_elementOffset), "Sliced device tensor range exceeds underlying buffer bounds.");
             }
 
-            nuint byteCount = checked((nuint)ElementCount * (nuint)sizeof(T));
-            fixed (T* pDst = dstSpan)
-            {
-                CopyDeviceToHost((IntPtr)pDst, DevicePointer, byteCount, stream);
-            }
+            _buffer.CopyToHost(dstSpan, checked((int)_elementOffset), stream);
             return;
         }
 
@@ -277,7 +505,6 @@ public sealed unsafe class DeviceResidentTensor<T> : IDisposable where T : unman
         int innerLen = rank > 0 ? _shape[rank - 1] : 1;
         bool innerContiguous = innerStride == 1;
         int runElements = innerContiguous ? innerLen : 1;
-        nuint runBytes = checked((nuint)runElements * (nuint)sizeof(T));
         int outerDimCount = innerContiguous ? rank - 1 : rank;
 
         Span<int> coords = stackalloc int[Math.Max(1, outerDimCount)];
@@ -289,50 +516,32 @@ public sealed unsafe class DeviceResidentTensor<T> : IDisposable where T : unman
             outerIterations = checked(outerIterations * _shape[d]);
         }
 
-        fixed (T* pDstBase = dstSpan)
+        long dstIdx = 0;
+        for (long iter = 0; iter < outerIterations; iter++)
         {
-            long dstIdx = 0;
-            for (long iter = 0; iter < outerIterations; iter++)
+            long srcElemOffset = _elementOffset;
+            for (int d = 0; d < outerDimCount; d++)
             {
-                long srcElemOffset = _elementOffset;
-                for (int d = 0; d < outerDimCount; d++)
-                {
-                    srcElemOffset = checked(srcElemOffset + (long)coords[d] * _longStrides[d]);
-                }
-
-                if (srcElemOffset < 0 || checked(srcElemOffset + runElements) > _buffer.ElementCount)
-                {
-                    throw new ArgumentOutOfRangeException(nameof(_elementOffset), "Strided device tensor slice exceeds underlying buffer bounds.");
-                }
-
-                IntPtr srcPtr = baseDevPtr + (nint)checked(srcElemOffset * (long)sizeof(T));
-                IntPtr dstPtr = (IntPtr)(pDstBase + dstIdx);
-                CopyDeviceToHost(dstPtr, srcPtr, runBytes, stream);
-                dstIdx += runElements;
-
-                for (int d = outerDimCount - 1; d >= 0; d--)
-                {
-                    coords[d]++;
-                    if (coords[d] < _shape[d])
-                    {
-                        break;
-                    }
-                    coords[d] = 0;
-                }
+                srcElemOffset = checked(srcElemOffset + (long)coords[d] * _longStrides[d]);
             }
-        }
-    }
 
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static void CopyDeviceToHost(IntPtr dstHost, IntPtr srcDevice, nuint byteCount, IntPtr stream)
-    {
-        if (stream == IntPtr.Zero)
-        {
-            CuDriver.Check(CuDriver.MemcpyDtoH(dstHost, srcDevice, byteCount), "cuMemcpyDtoH");
-        }
-        else
-        {
-            CuDriver.Check(CuDriver.MemcpyDtoHAsync(dstHost, srcDevice, byteCount, stream), "cuMemcpyDtoHAsync");
+            if (srcElemOffset < 0 || checked(srcElemOffset + runElements) > _buffer.ElementCount)
+            {
+                throw new ArgumentOutOfRangeException(nameof(_elementOffset), "Strided device tensor slice exceeds underlying buffer bounds.");
+            }
+
+            _buffer.CopyToHost(dstSpan.Slice(checked((int)dstIdx), runElements), checked((int)srcElemOffset), stream);
+            dstIdx += runElements;
+
+            for (int d = outerDimCount - 1; d >= 0; d--)
+            {
+                coords[d]++;
+                if (coords[d] < _shape[d])
+                {
+                    break;
+                }
+                coords[d] = 0;
+            }
         }
     }
 
@@ -404,10 +613,14 @@ public sealed unsafe class DeviceResidentTensor<T> : IDisposable where T : unman
         if (!a.IsContiguous || !b.IsContiguous)
             throw new InvalidOperationException("DeviceResidentTensor.MatMul requires contiguous tensors. Sliced or strided views must be copied to a contiguous buffer prior to GEMM execution.");
 
+        if (a.BackendKind != b.BackendKind)
+            throw new NotSupportedException($"Resident MatMul requires both operands on the same GPU backend (got {a.BackendKind} and {b.BackendKind}).");
+
         int m = a.Shape[0];
         int k = a.Shape[1];
         int n = b.Shape[1];
 
+        bool ownsDest = destination == null;
         if (destination != null)
         {
             ObjectDisposedException.ThrowIf(destination.IsDisposed, destination);
@@ -417,32 +630,57 @@ public sealed unsafe class DeviceResidentTensor<T> : IDisposable where T : unman
                 throw new ArgumentException($"Destination tensor shape [{destination.Shape[0]}, {destination.Shape[1]}] does not match product dimensions [{m}, {n}].", nameof(destination));
             if (!destination.IsContiguous)
                 throw new InvalidOperationException("DeviceResidentTensor.MatMul requires a contiguous destination tensor.");
+            if (destination.BackendKind != a.BackendKind)
+                throw new NotSupportedException($"Resident MatMul destination must reside on the same GPU backend as operands (expected {a.BackendKind}, got {destination.BackendKind}).");
         }
         else
         {
-            destination = DeviceResidentTensor<float>.Allocate(m, n);
+            destination = DeviceResidentTensor<float>.AllocateLike(a._buffer, m, n);
         }
 
-        // 1. NVIDIA CUDA fast resident GEMM path
-        if (a.DevicePointer != IntPtr.Zero && b.DevicePointer != IntPtr.Zero && destination.DevicePointer != IntPtr.Zero)
+        try
         {
-            if (GpuAccelerator.ExecuteNvidiaGemm(a, b, destination, stream))
+            switch (a.BackendKind)
             {
-                return destination;
-            }
-        }
+                case GpuBackendKind.Cuda:
+                    if (a.DevicePointer != IntPtr.Zero && b.DevicePointer != IntPtr.Zero && destination.DevicePointer != IntPtr.Zero &&
+                        GpuAccelerator.ExecuteNvidiaGemm(a, b, destination, stream))
+                    {
+                        return destination;
+                    }
+                    break;
 
-        // 2. Direct3D 12 resident GEMM path (AMD Radeon APUs / discrete GPUs on Windows)
-        if (OperatingSystem.IsWindows() && D3D12GemmKernel.IsSupported &&
-            a.GpuVirtualAddress != 0 && b.GpuVirtualAddress != 0 && destination.GpuVirtualAddress != 0)
+                case GpuBackendKind.Hip:
+                    if (HipGemmKernel.ExecuteResident(a, b, destination, stream))
+                    {
+                        return destination;
+                    }
+                    break;
+
+                case GpuBackendKind.Vulkan:
+                    if (VulkanGemmKernel.ExecuteResident(a, b, destination))
+                    {
+                        return destination;
+                    }
+                    break;
+
+                case GpuBackendKind.D3D12:
+                    if (OperatingSystem.IsWindows() && D3D12GemmKernel.IsSupported &&
+                        a.GpuVirtualAddress != 0 && b.GpuVirtualAddress != 0 && destination.GpuVirtualAddress != 0 &&
+                        D3D12GemmKernel.ExecuteResident(a, b, destination))
+                    {
+                        return destination;
+                    }
+                    break;
+            }
+
+            throw new InvalidOperationException($"Resident GPU GEMM kernel execution failed on backend {a.BackendKind}.");
+        }
+        catch
         {
-            if (D3D12GemmKernel.ExecuteResident(a, b, destination))
-            {
-                return destination;
-            }
+            if (ownsDest) destination.Dispose();
+            throw;
         }
-
-        throw new InvalidOperationException("Resident GPU GEMM kernel execution failed across all supported hardware backends.");
     }
 
     /// <inheritdoc/>

@@ -50,7 +50,8 @@ public enum AutogradOp : int
     Embedding = 43,
     ScaledDotProductAttention = 44,
     LSTM = 45,
-    GRU = 46
+    GRU = 46,
+    Checkpoint = 47
 }
 
 /// <summary>

@@ -9,9 +9,9 @@
 [![Website](https://img.shields.io/badge/Website-glaciersoftware.dev-06b6d4.svg)](https://glaciersoftware.dev/)
 [![Glacier Ecosystem](https://img.shields.io/badge/Glacier-Ecosystem-06b6d4.svg)](https://github.com/ian-cowley/Glacier.Ecosystem)
 
-`Glacier.Tensor` is a pure C# N-dimensional strided tensor, reverse-mode autograd, and deep-learning engine for `.NET 10+`.
+`Glacier.Tensor` is a pure C# N-dimensional strided tensor, reverse-mode autograd, and deep-learning engine for `.NET 10+` (`v2.0.0`, powered by `Glacier.Gpu v2.0.0`).
 
-It stores data in 64-byte-aligned unmanaged `NativeMemoryBlock<T>` slabs with atomic reference counting, pairs a `[ThreadStatic]` `AutogradTape` with vision and sequence layers (`Conv2D`, `BatchNorm2D`, `MultiHeadAttention`, `LSTM`, `GRU`), exports `.safetensors` and ONNX IR v8 protobuf graphs under Native AOT, and dispatches GEMM across CPU SIMD (`AVX-512`/`AVX2`/`AdvSimd`), CUDA (`cuBLAS`, Tensor Core WMMA, Ozaki-II INT8-CRT FP64), Direct3D 12, and Vulkan 1.3.
+It stores data in 64-byte-aligned unmanaged `NativeMemoryBlock<T>` slabs with atomic reference counting, pairs a `[ThreadStatic]` `AutogradTape` (supporting `CheckpointScope` gradient checkpointing and `Reset()` slab reuse) with vision and sequence layers (`Conv2D`, `BatchNorm2D`, `MultiHeadAttention`, `LSTM`, `GRU`), runs fused FlashAttention-style tiled attention and native `Half`/`BFloat16` GPU GEMM, exports `.safetensors` and ONNX IR v8 protobuf graphs under Native AOT (`IsAotCompatible` + trim/AOT analyzers), and dispatches unified `DeviceResidentTensor<T>` compute across CPU SIMD (`AVX-512`/`AVX2`/`AdvSimd`), NVIDIA CUDA (`cuBLAS`, Tensor Core `sm_75`/`sm_80` PTX, Ozaki-II INT8-CRT FP64), AMD ROCm/HIP (`AmdRdnaEngine` COv5 `.hsaco`), Direct3D 12, and Vulkan 1.3.
 
 ![Glacier.Tensor Overview](assets/overview.jpg)
 
@@ -54,17 +54,19 @@ OnnxGraphExporter.Export(net, [1, 3, 16, 16], "vision_net.onnx");
 
 ## Highlights
 
-Measured on an AMD Ryzen AI 9 HX 370 (`.NET 10.0.15`, Windows 11) with NVIDIA GeForce RTX 4060 Laptop GPU:
+Measured on an AMD Ryzen AI 9 HX 370 w/ Radeon 890M (`gfx1150`) + NVIDIA GeForce RTX 4060 Laptop GPU (`sm_89`, `.NET 10.0.15`/`10.0.16`, Windows 11):
 
 | Capability / Benchmark | Scope / Backend | Measured Result | Key Types |
 | :--- | :--- | ---: | :--- |
-| **GEMM `2048 x 2048` FP32** | CPU (`GemmKernels.MatMul`) | **800.70 GFLOPS** (`21.46 ms`) | `GemmKernels`, `DoubleGemmKernels` |
-| **GEMM `2048 x 2048` FP32** | RTX 4060 CUDA / Vulkan / D3D12 Resident | **9.34** / **4.99** / **3.99 TFLOPS** | `DeviceResidentTensor<T>`, `GpuAccelerator` |
-| **GEMM `4096 x 4096` FP64** | RTX 4060 Ozaki-II INT8-CRT Resident | **2.04 TFLOPS** (`9.4x` vs DGEMM) | `Fp64GemmMode`, `OzakiFp64GemmKernel` |
-| **DL Layers Fwd+Bwd (`ShortRun`)** | `Conv2D` / `BatchNorm2D` / `MHA` / `LSTM` | `7.23` / `1.25` / `2.60` / `2.86 ms` | `Conv2D`, `MultiHeadAttention`, `LSTM`, `GRU` |
-| **Autograd, AMP & Serialization** | `.safetensors` + ONNX v8 / Opset 18 (`onnxruntime` PASS) | `0.267 ms` MHA round-trip | `AutogradTape`, `AmpContext`, `OnnxGraphExporter` |
+| **GEMM `2048 x 2048` FP32** | CPU (`GemmKernels.MatMul`) | **758.48 GFLOPS** (`22.65 ms`) | `GemmKernels`, `DoubleGemmKernels` |
+| **GEMM `1024 x 1024` FP32** | CUDA / Vulkan / D3D12 / AMD HIP Resident | **7.88** / **3.85** / **1.59** / **1.18 TFLOPS** | `DeviceResidentTensor<T>`, `GpuAccelerator` |
+| **Native FP16 / BF16 `1024 x 1024`** | CUDA / AMD HIP Resident (`Half`, `BFloat16`) | **5.15 / 4.67** (CUDA) · **1.24 / 1.28** TFLOPS (HIP) | `DeviceResidentTensorHalfExtensions`, `DeviceResidentTensorBFloat16Extensions` |
+| **Fused FlashAttention `[2,8,512,64]`** | CUDA PTX / CPU SIMD / AMD HIP HSACO | **3.11** / **3.66** / **9.00 ms** | `FlashAttentionKernels`, `DeviceResidentTensorAttentionExtensions` |
+| **GEMM `4096 x 4096` FP64** | RTX 4060 Ozaki-II INT8-CRT Resident | **1.98 TFLOPS** (`9.2x` vs DGEMM) | `Fp64GemmMode`, `OzakiFp64GemmKernel` |
+| **Gradient Checkpointing + Autograd** | `CheckpointScope` + `AutogradTape.Reset()` (50 steps) | **0.580 ms/step** (`100%` grad parity) | `CheckpointScope`, `AutogradScratchWorkspace` |
+| **DL Layers & Serialization** | `Conv2D` / `BatchNorm2D` / `MHA` / `LSTM` / ONNX (`onnxruntime` PASS) | `0.267 ms` MHA `.safetensors` | `AutogradTape`, `AmpContext`, `OnnxGraphExporter` |
 
-See [docs/benchmarks.md](docs/benchmarks.md) for full BenchmarkDotNet runs, ONNX conformance diffs (`<= 7.15e-7`), and Qwen 2.5 7B LoRA step latencies.
+See [docs/benchmarks.md](docs/benchmarks.md) for full BenchmarkDotNet runs, ONNX conformance diffs (`<= 7.15e-7`), multi-backend GPU tables, and Qwen 2.5 7B LoRA step latencies.
 
 ## Go Deeper
 

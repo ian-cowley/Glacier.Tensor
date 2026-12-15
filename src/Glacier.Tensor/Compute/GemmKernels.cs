@@ -12,7 +12,7 @@ namespace Glacier.Tensor.Compute;
 /// Implements AVX-512 FMA (8x16 / 4x16 tile), AVX2 FMA (8x8 / 4x8 tile), ARM64 AdvSimd / Vector128 (4x4 tile),
 /// and cache-friendly panel packing for contiguous and transposed operands.
 /// </summary>
-public static unsafe class GemmKernels
+public static unsafe partial class GemmKernels
 {
     private const int DefaultBlockM = 64;
     private const int LargeBlockN = 128;

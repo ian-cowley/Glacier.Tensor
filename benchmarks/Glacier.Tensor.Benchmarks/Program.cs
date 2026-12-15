@@ -25,6 +25,10 @@ else if (args.Length > 0 && args[0].Equals("--fp64", StringComparison.OrdinalIgn
 {
     GpuBenchmarks.RunOzakiFp64Benchmark();
 }
+else if (args.Length > 0 && args[0].Equals("--v2", StringComparison.OrdinalIgnoreCase))
+{
+    GpuBenchmarks.RunV2Benchmarks();
+}
 else
 {
     Console.WriteLine("Running high-precision GEMM microbenchmarks...\n");
@@ -64,6 +68,7 @@ else
     GpuBenchmarks.RunOzakiFp64Benchmark();
     GpuBenchmarks.RunD3D12Benchmark();
     GpuBenchmarks.RunVulkanBenchmark();
+    GpuBenchmarks.RunV2Benchmarks();
 }
 
 static void RunAutogradTrainingBenchmark()

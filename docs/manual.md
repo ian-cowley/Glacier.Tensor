@@ -141,7 +141,9 @@ All layers implement `ILayer` (`Forward`, `ZeroGrad`, `Parameters`, `Gradients`,
 ### Sequence & Attention Layers
 
 - **`Embedding(numEmbeddings, embeddingDim, paddingIdx = null)`:** Maps `Tensor<int>` or `Tensor<long>` token IDs to `[..., embeddingDim]` vectors.
-- **`ScaledDotProductAttention(isCausal = false, scale = null)`:** Computes attention over 2D, 3D, or 4D `(Q, K, V)` tensors with optional additive masks and GQA support.
+- **`ScaledDotProductAttention(isCausal = false, scale = null)`:** Computes fused online-softmax attention (`FlashAttentionKernels`) over 2D, 3D, or 4D `(Q, K, V)` tensors with optional additive masks and GQA support, recomputing tiles from `O(B * H * seqQ)` log-sum-exp statistics during backward. Also available on `DeviceResidentTensor<float>` via `.ScaledDotProductAttention(...)`.
+- **`CheckpointScope.Run(...)`:** Wraps forward `ILayer` or delegate segments (`CheckpointScope.Run(layer, x)` / `CheckpointScope.Run(fn, inputs)`) to discard intermediate activations during forward and deterministically recompute them during `AutogradTape.Backward`, preserving `BatchNorm` running-stat update counts and `Dropout` masks.
+- **`AutogradTape.Reset()` & `AutogradScratchWorkspace`:** Reuses pooled unmanaged slabs across steps (`tape.Reset()`), exposes `AttentionScratchA`/`B`, `RentScratchTensor(...)`, and caches per-engine `GetOrCreateGpuPool<T>(IGpuEngine)` buffers.
 - **`MultiHeadAttention(embedDim, numHeads, bias = true, isCausal = false)`:** Projects `Q`, `K`, `V`, and output with full autograd support for self-attention and cross-attention.
 - **`LSTM(inputSize, hiddenSize, numLayers = 1, bias = true, batchFirst = true)`:** Multi-layer LSTM (`[i, f, g, o]` gate order) returning `(Output, Hn, Cn)` with full BPTT.
 - **`GRU(inputSize, hiddenSize, numLayers = 1, bias = true, batchFirst = true)`:** Multi-layer GRU (`[r, z, n]` gate order) returning `(Output, Hn)` with full BPTT.
@@ -173,7 +175,7 @@ using var features = cnn.Forward(img); // [2, 16, 8, 8]
 
 ## 6. CPU SIMD & GPU Acceleration (`Glacier.Tensor.Compute`)
 
-Pass a `GpuTarget` (`Auto`, `Cpu`, `Nvidia`, `NvidiaTensorCore`, `Direct3D12`, `Vulkan`, `Amd`, `DualGpu`) to `TensorOps.MatMul` or `GpuAccelerator.AcceleratedMatMul`. Keep tensors in GPU VRAM across steps using `DeviceResidentTensor<T>`, or run FP64 matrix multiplications with `Fp64GemmMode.Auto` / `Fp64GemmMode.OzakiInt8`.
+Pass a `GpuTarget` (`Auto`, `Cpu`, `Nvidia`, `NvidiaTensorCore`, `Direct3D12`, `Vulkan`, `Amd`, `DualGpu`) to `TensorOps.MatMul` or `GpuAccelerator.AcceleratedMatMul` (supporting `float`, `Half`, `BFloat16`, and `double`). Keep tensors in GPU VRAM across steps using `DeviceResidentTensor<T>` (`Allocate`, `AllocateCuda`, `AllocateHip`, `AllocateVulkan`, `AllocateD3D12`, `CopyTo`, `MatMul`, `DeviceResidentTensorHalfExtensions`, `DeviceResidentTensorBFloat16Extensions`, and `DeviceResidentTensorAttentionExtensions`) backed by unified `Glacier.Gpu v2.0.0` `GpuBuffer<T>`, or run FP64 matrix multiplications with `Fp64GemmMode.Auto` / `Fp64GemmMode.OzakiInt8`.
 
 ---
 

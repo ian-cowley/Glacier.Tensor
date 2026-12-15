@@ -5,7 +5,7 @@ This guide shows how to install `Glacier.Tensor`, train a small convolutional ne
 ## Prerequisites
 
 - [.NET 10 SDK](https://dotnet.microsoft.com/download/dotnet/10.0) or newer
-- Windows, Linux, or macOS (x64 or ARM64); optional CUDA, Direct3D 12, or Vulkan driver for GPU GEMM acceleration
+- Windows, Linux, or macOS (x64 or ARM64); optional CUDA, AMD ROCm/HIP, Direct3D 12, or Vulkan driver for GPU acceleration
 
 ## Step 1: Add the Package
 
@@ -71,6 +71,6 @@ dotnet test Glacier.Tensor.slnx -c Release
 
 ## Next Steps
 
-- Read the [User Manual](../manual.md) for broadcasting rules, `AmpContext` mixed precision, `MultiHeadAttention`, `LSTM`/`GRU`, and `DeviceResidentTensor<T>`.
-- Review [Architecture](../architecture.md) to inspect unmanaged reference counting and the `[ThreadStatic]` autograd tape stack.
-- Check [Benchmarks](../benchmarks.md) for CPU SIMD, CUDA, Vulkan, D3D12, and Ozaki-II FP64 GEMM numbers.
+- Read the [User Manual](../manual.md) for broadcasting rules, `AmpContext` mixed precision (`Half`/`BFloat16`), `CheckpointScope`, fused FlashAttention, `MultiHeadAttention`, `LSTM`/`GRU`, and multi-backend `DeviceResidentTensor<T>`.
+- Review [Architecture](../architecture.md) to inspect unmanaged reference counting, slab reuse, and the `[ThreadStatic]` autograd tape stack.
+- Check [Benchmarks](../benchmarks.md) for CPU SIMD, CUDA, AMD HIP, Vulkan, D3D12, FP16/BF16, FlashAttention, and Ozaki-II FP64 GEMM numbers.

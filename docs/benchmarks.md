@@ -6,15 +6,19 @@ All measurements below come from physical hardware execution using the `Glacier.
 
 - **CPU:** AMD Ryzen AI 9 HX 370 (12 cores / 24 threads, Zen 5, AVX-512)
 - **Discrete GPU:** NVIDIA GeForce RTX 4060 Laptop GPU (8 GB GDDR6, `sm_89`)
+- **Integrated GPU:** AMD Radeon 890M Graphics (RDNA 3.5 `gfx1150`, ROCm/HIP COv5 + Vulkan 1.3 + D3D12)
 - **RAM:** 31 GB
 - **OS:** Windows 11 (`10.0.26300.0`)
-- **Runtime:** `.NET 10.0.15` (`.NET SDK 11.0.100`, Release x64)
+- **Runtime:** `.NET 10.0.15` / `.NET 10.0.16` (Release x64)
 
 ## Reproduce Locally
 
 ```bash
-# Full console benchmark suite (CPU GEMM, Autograd MLP, LoRA layers, CUDA, FP64 Ozaki-II, D3D12, Vulkan)
+# Full console benchmark suite (CPU GEMM, Autograd MLP, LoRA layers, CUDA, FP64 Ozaki-II, D3D12, Vulkan, v2.0.0 suite)
 dotnet run --project benchmarks/Glacier.Tensor.Benchmarks/Glacier.Tensor.Benchmarks.csproj -c Release
+
+# v2.0.0 multi-backend resident, FP16/BF16 GEMM, FlashAttention & CheckpointScope suite only
+dotnet run --project benchmarks/Glacier.Tensor.Benchmarks/Glacier.Tensor.Benchmarks.csproj -c Release -- --v2
 
 # IEEE FP64 Ozaki-II INT8-CRT vs native cublasDgemm vs CPU AVX-512 only
 dotnet run --project benchmarks/Glacier.Tensor.Benchmarks/Glacier.Tensor.Benchmarks.csproj -c Release -- --fp64
@@ -111,3 +115,36 @@ Measured with BenchmarkDotNet v0.15.8 (`ShortRun`, `IterationCount=3`, `WarmupCo
 
 - **Verified ONNX round-trip layers:** `Sequential`, `Linear`, `GELU`, `Conv2D`, `BatchNorm2D`, `ReLU`, `MaxPool2D`, `MultiHeadAttention`, `LSTM`, `GRU`, and `LayerNorm`.
 - **Experimental ONNX export paths (not yet validated against `onnxruntime`):** `Conv1D`, `DepthwiseConv2D`, `ConvTranspose2D`, `AvgPool2D`, `BatchNorm1D`, `GroupNorm`, `Embedding`, `LoraLinear`, `SiLU`, and `Sigmoid`.
+
+---
+
+## 7. Glacier.Tensor v2.0.0 Multi-Backend, Mixed-Precision, FlashAttention & Checkpoint Benchmarks
+
+Measured via `--v2` in Release x64 on the same dual-GPU host (NVIDIA GeForce RTX 4060 Laptop GPU `sm_89` + AMD Radeon 890M `gfx1150` + Ryzen AI 9 HX 370 CPU):
+
+### 7.1 Multi-Backend Resident `Float32` GEMM (`1024 x 1024`, `DeviceResidentTensor<float>`)
+
+| Backend | Hardware Device | Average Latency | Throughput |
+| :--- | :--- | ---: | ---: |
+| **CUDA** | NVIDIA GeForce RTX 4060 Laptop GPU | `0.272 ms` | **7,883.6 GFLOPS (`7.88 TFLOPS`)** |
+| **Vulkan 1.3** | NVIDIA GeForce RTX 4060 Laptop GPU | `0.557 ms` | **3,853.6 GFLOPS (`3.85 TFLOPS`)** |
+| **Direct3D 12** | AMD Radeon 890M Graphics | `1.349 ms` | **1,592.0 GFLOPS (`1.59 TFLOPS`)** |
+| **AMD ROCm/HIP (`gfx1150`)** | AMD Radeon 890M Graphics | `1.819 ms` | **1,180.7 GFLOPS (`1.18 TFLOPS`)** |
+
+### 7.2 Native Mixed-Precision Resident GEMM (`1024 x 1024`)
+
+| Backend & Precision | Kernel Path | Average Latency | Throughput |
+| :--- | :--- | ---: | ---: |
+| **CUDA `Half` (`FP16 -> FP16`)** | Embedded `sm_75` Tensor Core / tiled PTX | `0.417 ms` | **5,153.4 GFLOPS (`5.15 TFLOPS`)** |
+| **CUDA `BFloat16` (`BF16 -> BF16`)** | Embedded `sm_80` Tensor Core / tiled PTX | `0.460 ms` | **4,667.8 GFLOPS (`4.67 TFLOPS`)** |
+| **AMD HIP `Half` (`FP16 -> FP16`)** | Embedded COv5 `.hsaco` (`gemm_fp16_f16`) | `1.737 ms` | **1,236.3 GFLOPS (`1.24 TFLOPS`)** |
+| **AMD HIP `BFloat16` (`BF16 -> BF16`)** | Embedded COv5 `.hsaco` (`gemm_bf16_bf16`) | `1.678 ms` | **1,280.1 GFLOPS (`1.28 TFLOPS`)** |
+
+### 7.3 Fused FlashAttention-Style Scaled Dot-Product Attention & Gradient Checkpointing
+
+| Workload | Scope / Target | Measured Result | Notes |
+| :--- | :--- | ---: | :--- |
+| **FlashAttention Forward (`[2, 8, 512, 64]`, causal)** | CUDA Resident (`DeviceResidentTensor`) | **3.110 ms** | Online softmax PTX (`O(B*H*S)` state) |
+| **FlashAttention Forward (`[2, 8, 512, 64]`, causal)** | CPU SIMD Tiled (`FlashAttentionKernels`) | **3.66 ms** | Zero `O(seqQ * seqK)` matrix allocation |
+| **FlashAttention Forward (`[2, 8, 512, 64]`, causal)** | AMD HIP Resident (`gfx1150` `.hsaco`) | **8.997 ms** | Multi-arch Wave32/Wave64 kernel |
+| **`CheckpointScope` + `AutogradTape.Reset()` (50 steps)** | MLP `64x128 -> 256 -> 16` + `AdamW` | **0.580 ms/step** | `26,601 B/step` recomputed backward alloc; `O(1)` retained activations |
