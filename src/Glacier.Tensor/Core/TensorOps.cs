@@ -106,6 +106,86 @@ public static partial class TensorOps
         return cNd;
     }
 
+    /// <summary>
+    /// Native FP16 (<see cref="Half"/>) matrix multiplication (<c>Rank &gt;= 2 * Rank 2</c>) dispatched via <see cref="GpuAccelerator"/>.
+    /// </summary>
+    public static Tensor<Half> MatMul(Tensor<Half> a, Tensor<Half> b, GpuTarget target = GpuTarget.Auto)
+    {
+        ArgumentNullException.ThrowIfNull(a);
+        ArgumentNullException.ThrowIfNull(b);
+        if (a.Rank < 2 || b.Rank != 2)
+            throw new ArgumentException("MatMul expects a Rank >= 2 first operand and a 2D second operand.");
+
+        int k = a.Shape[a.Rank - 1];
+        if (k != b.Shape[0])
+            throw new ArgumentException($"Inner dimension mismatch: {k} != {b.Shape[0]}.");
+
+        int n = b.Shape[1];
+        if (a.Rank == 2)
+        {
+            var c = new Tensor<Half>(a.Shape[0], n);
+            GpuAccelerator.AcceleratedMatMul(a, b, c, transposeA: false, transposeB: false, target);
+            return c;
+        }
+
+        Span<int> outDims = stackalloc int[a.Rank];
+        for (int i = 0; i < a.Rank - 1; i++) outDims[i] = a.Shape[i];
+        outDims[a.Rank - 1] = n;
+        var cNd = new Tensor<Half>(new Shape8(outDims));
+        int mFlat = k > 0 ? checked((int)(a.ElementCount / k)) : 0;
+        if (mFlat > 0 && n > 0 && k > 0)
+        {
+            using var aContig = a.IsContiguous ? null : a.Contiguous();
+            var aSrc = aContig ?? a;
+            var shape2dA = new Shape8([mFlat, k]);
+            var shape2dC = new Shape8([mFlat, n]);
+            using var a2d = new Tensor<Half>(aSrc.MemoryBlock, shape2dA, Strides8.ComputeContiguous(shape2dA), aSrc.ElementOffset, addRef: true);
+            using var c2d = new Tensor<Half>(cNd.MemoryBlock, shape2dC, Strides8.ComputeContiguous(shape2dC), cNd.ElementOffset, addRef: true);
+            GpuAccelerator.AcceleratedMatMul(a2d, b, c2d, transposeA: false, transposeB: false, target);
+        }
+        return cNd;
+    }
+
+    /// <summary>
+    /// Native <see cref="BFloat16"/> matrix multiplication (<c>Rank &gt;= 2 * Rank 2</c>) dispatched via <see cref="GpuAccelerator"/>.
+    /// </summary>
+    public static Tensor<BFloat16> MatMul(Tensor<BFloat16> a, Tensor<BFloat16> b, GpuTarget target = GpuTarget.Auto)
+    {
+        ArgumentNullException.ThrowIfNull(a);
+        ArgumentNullException.ThrowIfNull(b);
+        if (a.Rank < 2 || b.Rank != 2)
+            throw new ArgumentException("MatMul expects a Rank >= 2 first operand and a 2D second operand.");
+
+        int k = a.Shape[a.Rank - 1];
+        if (k != b.Shape[0])
+            throw new ArgumentException($"Inner dimension mismatch: {k} != {b.Shape[0]}.");
+
+        int n = b.Shape[1];
+        if (a.Rank == 2)
+        {
+            var c = new Tensor<BFloat16>(a.Shape[0], n);
+            GpuAccelerator.AcceleratedMatMul(a, b, c, transposeA: false, transposeB: false, target);
+            return c;
+        }
+
+        Span<int> outDims = stackalloc int[a.Rank];
+        for (int i = 0; i < a.Rank - 1; i++) outDims[i] = a.Shape[i];
+        outDims[a.Rank - 1] = n;
+        var cNd = new Tensor<BFloat16>(new Shape8(outDims));
+        int mFlat = k > 0 ? checked((int)(a.ElementCount / k)) : 0;
+        if (mFlat > 0 && n > 0 && k > 0)
+        {
+            using var aContig = a.IsContiguous ? null : a.Contiguous();
+            var aSrc = aContig ?? a;
+            var shape2dA = new Shape8([mFlat, k]);
+            var shape2dC = new Shape8([mFlat, n]);
+            using var a2d = new Tensor<BFloat16>(aSrc.MemoryBlock, shape2dA, Strides8.ComputeContiguous(shape2dA), aSrc.ElementOffset, addRef: true);
+            using var c2d = new Tensor<BFloat16>(cNd.MemoryBlock, shape2dC, Strides8.ComputeContiguous(shape2dC), cNd.ElementOffset, addRef: true);
+            GpuAccelerator.AcceleratedMatMul(a2d, b, c2d, transposeA: false, transposeB: false, target);
+        }
+        return cNd;
+    }
+
     public static Tensor<float> Add(Tensor<float> a, Tensor<float> b)
     {
         ArgumentNullException.ThrowIfNull(a);
@@ -254,7 +334,7 @@ public static partial class TensorOps
 
         var c = new Tensor<float>(a.Shape);
         var mask = new Tensor<float>(a.Shape);
-        ElementwiseKernels.Dropout(a, mask, c, dropProbability, rng);
+        ElementwiseKernels.Dropout(a, mask, c, dropProbability, CheckpointScope.ResolveDropoutRng(rng));
 
         c.RequiresGrad = a.RequiresGrad;
         if (c.RequiresGrad && AutogradTape.Current is { IsExecutingBackward: false } tape)

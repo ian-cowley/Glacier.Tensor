@@ -59,10 +59,63 @@ public sealed class AmpContext : IDisposable
             return TensorOps.MatMul(a, b);
         }
 
-        using var aCast = a.QuantizePrecision(current.DType);
-        using var bCast = b.QuantizePrecision(current.DType);
-        using var rawOut = TensorOps.MatMul(aCast, bCast);
-        return rawOut.QuantizePrecision(current.DType);
+        if (a.Rank == 2 && b.Rank == 2)
+        {
+            int k = a.Shape[1];
+            if (k != b.Shape[0])
+                throw new ArgumentException($"Inner dimension mismatch: {k} != {b.Shape[0]}.");
+
+            var output = new Tensor<float>(a.Shape[0], b.Shape[1]);
+            if (current.DType == AmpDType.Float16)
+            {
+                using var aHalf = a.ToHalf();
+                using var bHalf = b.ToHalf();
+                using var outHalf = new Tensor<Half>(output.Shape);
+                Compute.GpuAccelerator.AcceleratedMatMul(aHalf, bHalf, outHalf);
+                Compute.GemmKernels.ConvertToFloat32(outHalf.AsSpan(), output.AsSpan());
+            }
+            else
+            {
+                using var aBf = a.ToBFloat16();
+                using var bBf = b.ToBFloat16();
+                using var outBf = new Tensor<BFloat16>(output.Shape);
+                Compute.GpuAccelerator.AcceleratedMatMul(aBf, bBf, outBf);
+                Compute.GemmKernels.ConvertToFloat32(outBf.AsSpan(), output.AsSpan());
+            }
+
+            if (a.RequiresGrad || b.RequiresGrad)
+            {
+                output.RequiresGrad = true;
+                if (AutogradTape.Current is { IsExecutingBackward: false } tape)
+                {
+                    var aQuant = a.QuantizePrecision(current.DType);
+                    var bQuant = b.QuantizePrecision(current.DType);
+                    tape.TrackOwned(aQuant);
+                    tape.TrackOwned(bQuant);
+                    tape.Record(new TapeEntry(AutogradOp.MatMul, output, aQuant, bQuant));
+                }
+            }
+            return output;
+        }
+
+        var aCast = a.QuantizePrecision(current.DType);
+        var bCast = b.QuantizePrecision(current.DType);
+        var activeTape = (a.RequiresGrad || b.RequiresGrad) && AutogradTape.Current is { IsExecutingBackward: false } t ? t : null;
+        if (activeTape != null)
+        {
+            activeTape.TrackOwned(aCast);
+            activeTape.TrackOwned(bCast);
+            var rawOut = TensorOps.MatMul(aCast, bCast);
+            activeTape.TrackOwned(rawOut);
+            return rawOut.QuantizePrecision(current.DType);
+        }
+
+        using (aCast)
+        using (bCast)
+        using (var rawOut = TensorOps.MatMul(aCast, bCast))
+        {
+            return rawOut.QuantizePrecision(current.DType);
+        }
     }
 
     public static Tensor<Half> CastToHalf(Tensor<float> tensor) => tensor.ToHalf();

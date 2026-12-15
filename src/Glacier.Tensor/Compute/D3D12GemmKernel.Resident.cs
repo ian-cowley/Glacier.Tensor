@@ -6,6 +6,8 @@
 namespace Glacier.Tensor.Compute;
 
 using System;
+using System.Runtime.CompilerServices;
+using System.Runtime.Versioning;
 using Glacier.Tensor.Core;
 using Glacier.Tensor.Diagnostics;
 using Vortice.Direct3D12;
@@ -70,6 +72,46 @@ public static unsafe partial class D3D12GemmKernel
         int k = a.Shape[1];
         int n = b.Shape[1];
 
+        if (OperatingSystem.IsWindows() && a.Buffer.UnderlyingResource is ID3D12Resource resA)
+        {
+            var instance = ResolveInstanceForResource(resA);
+            return instance.ExecuteResident(a.GpuVirtualAddress, b.GpuVirtualAddress, c.GpuVirtualAddress, m, k, n, out diagnostics);
+        }
+
         return ExecuteResident(a.GpuVirtualAddress, b.GpuVirtualAddress, c.GpuVirtualAddress, m, k, n, out diagnostics);
+    }
+
+    [SupportedOSPlatform("windows")]
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    internal static ID3D12Device? ResolveDeviceForResource(ID3D12Resource resource)
+    {
+        return ResolveInstanceForResource(resource).Device;
+    }
+
+    [SupportedOSPlatform("windows")]
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static D3D12KernelInstance ResolveInstanceForResource(ID3D12Resource resource)
+    {
+        var dev = resource.GetDevice<ID3D12Device>();
+        IntPtr devPtr = dev.NativePointer;
+
+        if (s_default.EnsureInitialized() && s_default.Device is { } defDev && defDev.NativePointer == devPtr)
+        {
+            dev.Dispose();
+            return s_default;
+        }
+
+        if (s_amd.EnsureInitialized() && s_amd.Device is { } amdDev && amdDev.NativePointer == devPtr)
+        {
+            dev.Dispose();
+            return s_amd;
+        }
+
+        var instance = s_externalDevices.GetOrAdd(devPtr, _ => new D3D12KernelInstance(dev));
+        if (instance.Device is { } cachedDev && !ReferenceEquals(cachedDev, dev))
+        {
+            dev.Dispose();
+        }
+        return instance;
     }
 }

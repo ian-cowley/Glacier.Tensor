@@ -67,9 +67,34 @@ public static unsafe partial class GpuAccelerator
         HipDriver.IsAvailable() ||
         (OperatingSystem.IsWindows() && DirectMlDriver.HasAmdGpu) ||
         s_hasVulkanAmd.Value;
+    public static bool HasD3D12 => D3D12GemmKernel.IsSupported;
     public static bool HasDirect3D12 => D3D12GemmKernel.IsSupported;
     public static bool HasVulkan => VulkanGemmKernel.IsSupported;
+    public static bool HasHip => HipGemmKernel.IsSupported;
     public static IGpuEngine? Engine => s_gpuEngine.Value;
+
+    private static readonly Lazy<VulkanEngine?> s_vulkanEngine = new(() => GpuEngineFactory.TryCreateVulkanEngine());
+
+    internal static AmdRdnaEngine? TryGetHipEngine()
+    {
+        if (s_gpuEngine.IsValueCreated)
+        {
+            if (s_gpuEngine.Value is HeterogeneousEngine het && het.Amd is { IsInitialized: true } amdHet)
+                return amdHet;
+            if (s_gpuEngine.Value is AmdRdnaEngine amdEng && amdEng.IsInitialized)
+                return amdEng;
+        }
+
+        return HipGemmKernel.Engine;
+    }
+
+    internal static VulkanEngine? TryGetVulkanEngine()
+    {
+        if (s_gpuEngine.IsValueCreated && s_gpuEngine.Value is VulkanEngine vkEng && vkEng.IsInitialized)
+            return vkEng;
+
+        return s_vulkanEngine.Value;
+    }
 
     static GpuAccelerator()
     {
@@ -80,6 +105,17 @@ public static unsafe partial class GpuAccelerator
                 try
                 {
                     s_gpuEngine.Value?.Dispose();
+                }
+                catch (Exception ex)
+                {
+                    _ = ex;
+                }
+            }
+            if (s_vulkanEngine.IsValueCreated)
+            {
+                try
+                {
+                    s_vulkanEngine.Value?.Dispose();
                 }
                 catch (Exception ex)
                 {
@@ -981,6 +1017,11 @@ public static unsafe partial class GpuAccelerator
         if (OperatingSystem.IsWindows() && D3D12GemmKernel.IsAmdSupported)
         {
             if (ExecuteD3D12AmdGemmTransposed(a, b, c, transposeA, transposeB)) return true;
+        }
+
+        if (HipGemmKernel.IsSupported)
+        {
+            if (HipGemmKernel.Execute(a, b, c, transposeA, transposeB)) return true;
         }
 
         if (VulkanGemmKernel.IsAmdSupported)

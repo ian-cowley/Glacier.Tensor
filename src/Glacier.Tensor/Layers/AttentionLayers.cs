@@ -10,7 +10,10 @@ namespace Glacier.Tensor.Layers
         Tensor<float> Query,
         Tensor<float> Key,
         Tensor<float> Value,
-        Tensor<float> Probs,
+        Tensor<float> Output,
+        Tensor<float> LogSumExp,
+        Tensor<float>? AttnMask,
+        bool IsCausal,
         float Scale,
         int Batch,
         int HeadsQ,
@@ -308,95 +311,30 @@ namespace Glacier.Tensor.Core
             bool recordTape = (query.RequiresGrad || key.RequiresGrad || value.RequiresGrad)
                               && AutogradTape.Current is { IsExecutingBackward: false };
 
-            var probs = new Tensor<float>(batch, headsQ, seqQ, seqK);
+            Tensor<float>? logSumExp = recordTape ? new Tensor<float>(batch, headsQ, seqQ) : null;
 
-            using var qContig = (query.IsContiguous && query.ElementOffset == 0) ? null : query.Contiguous();
-            using var kContig = (key.IsContiguous && key.ElementOffset == 0) ? null : key.Contiguous();
-            using var vContig = (value.IsContiguous && value.ElementOffset == 0) ? null : value.Contiguous();
-            using var mContig = (attnMask == null || (attnMask.IsContiguous && attnMask.ElementOffset == 0)) ? null : attnMask.Contiguous();
-
-            var qSrc = qContig ?? query;
-            var kSrc = kContig ?? key;
-            var vSrc = vContig ?? value;
-            var mSrc = mContig ?? attnMask;
-
-            float* pQ = qSrc.DataPointer;
-            float* pK = kSrc.DataPointer;
-            float* pV = vSrc.DataPointer;
-            float* pOut = output.DataPointer;
-            float* pProbs = probs.DataPointer;
-
-            using var scoresMat = new Tensor<float>(seqQ, seqK);
-            float* pScores = scoresMat.DataPointer;
-            int headsPerKv = headsQ / headsKv;
-
-            for (int b = 0; b < batch; b++)
-            {
-                for (int h = 0; h < headsQ; h++)
-                {
-                    int hKv = h / headsPerKv;
-                    float* qPtr = pQ + ((long)b * headsQ + h) * seqQ * headDimK;
-                    float* kPtr = pK + ((long)b * headsKv + hKv) * seqK * headDimK;
-                    float* vPtr = pV + ((long)b * headsKv + hKv) * seqK * headDimV;
-                    float* probPtr = pProbs + ((long)b * headsQ + h) * seqQ * seqK;
-                    float* outPtr = pOut + ((long)b * headsQ + h) * seqQ * headDimV;
-
-                    using var qMat = WrapPtr2D(qPtr, seqQ, headDimK);
-                    using var kMat = WrapPtr2D(kPtr, seqK, headDimK);
-                    using var vMat = WrapPtr2D(vPtr, seqK, headDimV);
-                    using var pMat = WrapPtr2D(probPtr, seqQ, seqK);
-                    using var oMat = WrapPtr2D(outPtr, seqQ, headDimV);
-
-                    GpuAccelerator.AcceleratedMatMul(qMat, kMat, scoresMat, transposeA: false, transposeB: true, GpuTarget.Auto);
-
-                    for (int q = 0; q < seqQ; q++)
-                    {
-                        float* sRow = pScores + (long)q * seqK;
-                        float* pRow = probPtr + (long)q * seqK;
-                        float maxVal = float.NegativeInfinity;
-
-                        for (int k = 0; k < seqK; k++)
-                        {
-                            float s = sRow[k] * scaleVal;
-                            if (mSrc != null) s += ReadBroadcastMask(mSrc, b, h, q, k);
-                            if (isCausal && k > q) s = float.NegativeInfinity;
-                            sRow[k] = s;
-                            if (s > maxVal) maxVal = s;
-                        }
-
-                        double sumExp = 0.0;
-                        if (float.IsNegativeInfinity(maxVal))
-                        {
-                            new Span<float>(pRow, seqK).Clear();
-                            continue;
-                        }
-
-                        for (int k = 0; k < seqK; k++)
-                        {
-                            float e = float.IsNegativeInfinity(sRow[k]) ? 0.0f : MathF.Exp(sRow[k] - maxVal);
-                            pRow[k] = e;
-                            sumExp += e;
-                        }
-
-                        float invSum = sumExp > 0.0 ? (float)(1.0 / sumExp) : 0.0f;
-                        for (int k = 0; k < seqK; k++) pRow[k] *= invSum;
-                    }
-
-                    GpuAccelerator.AcceleratedMatMul(pMat, vMat, oMat, transposeA: false, transposeB: false, GpuTarget.Auto);
-                }
-            }
+            FlashAttentionKernels.Forward(
+                query,
+                key,
+                value,
+                output,
+                attnMask,
+                isCausal,
+                scaleVal,
+                logSumExp,
+                GpuTarget.Auto);
 
             output.RequiresGrad = query.RequiresGrad || key.RequiresGrad || value.RequiresGrad;
-            if (recordTape)
+            if (recordTape && logSumExp != null)
             {
                 var tape = AutogradTape.Current!;
-                tape.TrackOwned(probs);
+                tape.TrackOwned(logSumExp);
                 tape.Record(new TapeEntry(AutogradOp.ScaledDotProductAttention, output, query, key, scaleVal, value,
-                    0, 0, 0, new AttentionTapeContext(query, key, value, probs, scaleVal, batch, headsQ, headsKv, seqQ, seqK, headDimK, headDimV)));
+                    0, 0, 0, new AttentionTapeContext(query, key, value, output, logSumExp, attnMask, isCausal, scaleVal, batch, headsQ, headsKv, seqQ, seqK, headDimK, headDimV)));
             }
             else
             {
-                probs.Dispose();
+                logSumExp?.Dispose();
             }
 
             return output;
@@ -409,139 +347,26 @@ namespace Glacier.Tensor.Core
             Tensor<float>? dK,
             Tensor<float>? dV)
         {
-            if (dQ != null) dQ.Fill(0.0f);
-            if (dK != null) dK.Fill(0.0f);
-            if (dV != null) dV.Fill(0.0f);
-
-            using var doContig = (dO.IsContiguous && dO.ElementOffset == 0) ? null : dO.Contiguous();
-            using var qContig = (ctx.Query.IsContiguous && ctx.Query.ElementOffset == 0) ? null : ctx.Query.Contiguous();
-            using var kContig = (ctx.Key.IsContiguous && ctx.Key.ElementOffset == 0) ? null : ctx.Key.Contiguous();
-            using var vContig = (ctx.Value.IsContiguous && ctx.Value.ElementOffset == 0) ? null : ctx.Value.Contiguous();
-
-            var doSrc = doContig ?? dO;
-            var qSrc = qContig ?? ctx.Query;
-            var kSrc = kContig ?? ctx.Key;
-            var vSrc = vContig ?? ctx.Value;
-
-            int batch = ctx.Batch;
-            int headsQ = ctx.HeadsQ;
-            int headsKv = ctx.HeadsKv;
-            int headsPerKv = headsQ / headsKv;
-            int seqQ = ctx.SeqQ;
-            int seqK = ctx.SeqK;
-            int dKDim = ctx.HeadDimK;
-            int dVDim = ctx.HeadDimV;
-            float scale = ctx.Scale;
-
-            float* pDo = doSrc.DataPointer;
-            float* pQ = qSrc.DataPointer;
-            float* pK = kSrc.DataPointer;
-            float* pV = vSrc.DataPointer;
-            float* pProbs = ctx.Probs.DataPointer;
-            float* pDq = dQ != null ? dQ.DataPointer : null;
-            float* pDk = dK != null ? dK.DataPointer : null;
-            float* pDv = dV != null ? dV.DataPointer : null;
-
-            using var dPMat = new Tensor<float>(seqQ, seqK);
-            using var dScoresMat = new Tensor<float>(seqQ, seqK);
-            using var tmpDv = dV != null ? new Tensor<float>(seqK, dVDim) : null;
-            using var tmpDk = dK != null ? new Tensor<float>(seqK, dKDim) : null;
-
-            float* pDp = dPMat.DataPointer;
-            float* pDs = dScoresMat.DataPointer;
-
-            for (int b = 0; b < batch; b++)
-            {
-                for (int h = 0; h < headsQ; h++)
-                {
-                    int hKv = h / headsPerKv;
-                    float* doPtr = pDo + ((long)b * headsQ + h) * seqQ * dVDim;
-                    float* qPtr = pQ + ((long)b * headsQ + h) * seqQ * dKDim;
-                    float* kPtr = pK + ((long)b * headsKv + hKv) * seqK * dKDim;
-                    float* vPtr = pV + ((long)b * headsKv + hKv) * seqK * dVDim;
-                    float* probPtr = pProbs + ((long)b * headsQ + h) * seqQ * seqK;
-
-                    using var doMat = WrapPtr2D(doPtr, seqQ, dVDim);
-                    using var qMat = WrapPtr2D(qPtr, seqQ, dKDim);
-                    using var kMat = WrapPtr2D(kPtr, seqK, dKDim);
-                    using var vMat = WrapPtr2D(vPtr, seqK, dVDim);
-                    using var pMat = WrapPtr2D(probPtr, seqQ, seqK);
-
-                    if (pDv != null && tmpDv != null)
-                    {
-                        GpuAccelerator.AcceleratedMatMul(pMat, doMat, tmpDv, transposeA: true, transposeB: false, GpuTarget.Auto);
-                        float* dvDst = pDv + ((long)b * headsKv + hKv) * seqK * dVDim;
-                        var span = tmpDv.AsSpan();
-                        for (int i = 0; i < span.Length; i++) dvDst[i] += span[i];
-                    }
-
-                    if (pDq != null || pDk != null)
-                    {
-                        GpuAccelerator.AcceleratedMatMul(doMat, vMat, dPMat, transposeA: false, transposeB: true, GpuTarget.Auto);
-
-                        for (int q = 0; q < seqQ; q++)
-                        {
-                            float* pRow = probPtr + (long)q * seqK;
-                            float* dpRow = pDp + (long)q * seqK;
-                            float* dsRow = pDs + (long)q * seqK;
-
-                            double dot = 0.0;
-                            for (int k = 0; k < seqK; k++) dot += pRow[k] * dpRow[k];
-                            float dotF = (float)dot;
-                            for (int k = 0; k < seqK; k++) dsRow[k] = pRow[k] * (dpRow[k] - dotF) * scale;
-                        }
-
-                        if (pDq != null)
-                        {
-                            float* dqDst = pDq + ((long)b * headsQ + h) * seqQ * dKDim;
-                            using var dqMat = WrapPtr2D(dqDst, seqQ, dKDim);
-                            GpuAccelerator.AcceleratedMatMul(dScoresMat, kMat, dqMat, transposeA: false, transposeB: false, GpuTarget.Auto);
-                        }
-
-                        if (pDk != null && tmpDk != null)
-                        {
-                            GpuAccelerator.AcceleratedMatMul(dScoresMat, qMat, tmpDk, transposeA: true, transposeB: false, GpuTarget.Auto);
-                            float* dkDst = pDk + ((long)b * headsKv + hKv) * seqK * dKDim;
-                            var span = tmpDk.AsSpan();
-                            for (int i = 0; i < span.Length; i++) dkDst[i] += span[i];
-                        }
-                    }
-                }
-            }
-        }
-
-        private static float ReadBroadcastMask(Tensor<float> mask, int b, int h, int q, int k)
-        {
-            int rank = mask.Rank;
-            if (rank == 2)
-            {
-                int qIdx = mask.Shape[0] == 1 ? 0 : q;
-                int kIdx = mask.Shape[1] == 1 ? 0 : k;
-                return mask[qIdx, kIdx];
-            }
-            if (rank == 3)
-            {
-                int bIdx = mask.Shape[0] == 1 ? 0 : b;
-                int qIdx = mask.Shape[1] == 1 ? 0 : q;
-                int kIdx = mask.Shape[2] == 1 ? 0 : k;
-                return mask[bIdx, qIdx, kIdx];
-            }
-            if (rank == 4)
-            {
-                int bIdx = mask.Shape[0] == 1 ? 0 : b;
-                int hIdx = mask.Shape[1] == 1 ? 0 : h;
-                int qIdx = mask.Shape[2] == 1 ? 0 : q;
-                int kIdx = mask.Shape[3] == 1 ? 0 : k;
-                return mask[bIdx, hIdx, qIdx, kIdx];
-            }
-            throw new ArgumentException($"Unsupported attention mask rank {rank}; expected 2, 3, or 4.");
-        }
-
-        private static Tensor<float> WrapPtr2D(float* ptr, int rows, int cols)
-        {
-            var shape = new Shape8([rows, cols]);
-            var mem = new NativeMemoryBlock<float>(ptr, (long)rows * cols, ownsMemory: false);
-            return new Tensor<float>(mem, shape, Strides8.ComputeContiguous(shape), 0, addRef: false);
+            FlashAttentionKernels.BackwardTiled(
+                dO,
+                ctx.Query,
+                ctx.Key,
+                ctx.Value,
+                ctx.Output,
+                ctx.LogSumExp,
+                ctx.AttnMask,
+                ctx.IsCausal,
+                ctx.Scale,
+                ctx.Batch,
+                ctx.HeadsQ,
+                ctx.HeadsKv,
+                ctx.SeqQ,
+                ctx.SeqK,
+                ctx.HeadDimK,
+                ctx.HeadDimV,
+                dQ,
+                dK,
+                dV);
         }
     }
 }

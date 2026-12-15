@@ -58,9 +58,9 @@ flowchart TD
     style Scaler fill:#1e2028,stroke:#8b5cf6,stroke-width:2px,color:#e5e7eb
 ```
 
-- **Scoped Tape Stack:** `AutogradTape` stores a `[ThreadStatic]` stack of active tapes. Nested `using var inner = new AutogradTape();` blocks isolate subgraphs and restore outer tapes on disposal. Forward intermediates needed only for backward (such as `Dropout` masks, `MaxPool2D` indices, `BatchNorm` statistics, `ScaledDotProductAttention` probabilities, and `LSTM`/`GRU` gate caches) register via `AutogradTape.TrackOwned` and dispose deterministically with the tape.
-- **Backward Traversal:** Each `TapeEntry` stores an `AutogradOp` tag, tensor links, and an optional context object. `AutogradTape.Backward` traverses entries in reverse topological order and accumulates gradients via SIMD FMA kernels (`TensorBackwardKernels.AccumulateScaledSimd`). `AccumulateIntoExistingGrad` reduces broadcasted axes back to operand shapes using right-aligned NumPy/PyTorch stride-0 summation.
-- **Mixed Precision (`AmpContext` & `GradScaler`):** `AmpContext` tracks a `[ThreadStatic]` precision scope (`Float16` via `System.Half` or `BFloat16` round-to-nearest-even). `GradScaler` multiplies losses before `Backward`, unscales gradients by `1 / ScaleFactor`, skips `IOptimizer.Step()` on `Inf`/`NaN` overflow, and adjusts `ScaleFactor` using `GrowthInterval` and `BackoffFactor`.
+- **Scoped Tape Stack, Checkpointing & Slab Reuse:** `AutogradTape` stores a `[ThreadStatic]` stack of active tapes and retains pooled unmanaged backward slabs across `AutogradTape.Reset()`. Nested `using var inner = new AutogradTape();` blocks isolate subgraphs (`CheckpointScope` uses `SuppressRecordingScope()` during forward capture to avoid retaining intermediate activations and recomputes deterministically during `Backward`, guarding `BatchNorm1D`/`BatchNorm2D` running-stat updates via `CheckpointScope.IsRecomputing` and sharing deterministic `Dropout` RNG seeds).
+- **Backward Traversal & Scratch Workspace:** Each `TapeEntry` stores an `AutogradOp` tag, tensor links, and an optional context object. `AutogradTape.Backward` traverses entries in reverse topological order and accumulates gradients via SIMD FMA kernels (`TensorBackwardKernels.AccumulateScaledSimd`). `AutogradScratchWorkspace` provides `[ThreadStatic]` pre-allocated unmanaged buffers (`AttentionScratchA`/`B`, `RentScratchTensor`) and per-engine `GetOrCreateGpuPool<T>(IGpuEngine)` caching.
+- **Mixed Precision (`AmpContext` & `GradScaler`):** `AmpContext` tracks a `[ThreadStatic]` precision scope (`Float16` via `System.Half` or `BFloat16` round-to-nearest-even) and dispatches `AmpContext.MatMul` directly to native FP16/BF16 GEMM kernels. `GradScaler` multiplies losses before `Backward`, unscales gradients by `1 / ScaleFactor`, skips `IOptimizer.Step()` on `Inf`/`NaN` overflow, and adjusts `ScaleFactor` using `GrowthInterval` and `BackoffFactor`.
 
 ---
 
@@ -68,7 +68,7 @@ flowchart TD
 
 - **Convolutions & Pooling (`ConvKernels`):** `Conv1D`, `Conv2D`, `DepthwiseConv2D`, and `ConvTranspose2D` lower spatial patches via `Im2Col2D` and `Col2Im2D` and dispatch matrix multiplications through `GpuAccelerator.AcceleratedMatMul`. `MaxPool2D` records winning argmax indices for exact backward scatter, and `AvgPool2D` divides gradients uniformly across valid or padded windows.
 - **Normalization (`BatchNorm1D`, `BatchNorm2D`, `GroupNorm`):** `BatchNormCore` computes per-channel moments during training, updates `RunningMean` and `RunningVar` with unbiased variance, and switches to running statistics in evaluation mode (`Training = false`). `GroupNorm` normalizes across `(C / NumGroups, spatial...)` per sample.
-- **Sequence & Attention (`Embedding`, `ScaledDotProductAttention`, `MultiHeadAttention`, `LSTM`, `GRU`):** `Embedding` scatters gradients into `Weight.Grad` and skips `PaddingIdx`. `ScaledDotProductAttention` supports 2D, 3D, 4D, and GQA shapes with additive and causal masks. `LSTM` (`[i, f, g, o]`) and `GRU` (`[r, z, n]`) flatten input projections into one batched GEMM and run multi-layer BPTT across `Output`, `Hn`, and `Cn`.
+- **Sequence & Attention (`Embedding`, `ScaledDotProductAttention`, `MultiHeadAttention`, `LSTM`, `GRU`):** `Embedding` scatters gradients into `Weight.Grad` and skips `PaddingIdx`. `ScaledDotProductAttention` executes fused online-softmax tiling (`FlashAttentionKernels` on CPU SIMD, CUDA PTX, and AMD HIP `.hsaco`) across 2D, 3D, 4D, and GQA shapes with additive and causal masks, storing only `O(B * H * seqQ)` log-sum-exp statistics for tile recomputation during autograd backward. `LSTM` (`[i, f, g, o]`) and `GRU` (`[r, z, n]`) flatten input projections into one batched GEMM and run multi-layer BPTT across `Output`, `Hn`, and `Cn`.
 - **Broadcasting, Reductions & Structural Ops (`TensorOps`):** `ElementwiseKernels` runs contiguous SIMD kernels when shapes match and right-aligned stride-0 loops when shapes broadcast. `TensorOps` provides differentiable `Sum`, `Mean`, `Max`, `Var`, `Concat`, `Stack`, `Gather`, `Scatter`, `ScatterAdd`, and `Einsum`, plus non-differentiable `ArgMax`.
 
 ---
@@ -87,11 +87,14 @@ flowchart TD
   'fontFamily': 'Inter, Segoe UI, sans-serif'
 }}}%%
 flowchart TD
-    MatMul["TensorOps.MatMul / GpuAccelerator"] -->|"NvidiaTensorCore"| WMMA["WMMA PTX (sm_75+)"]
+    MatMul["TensorOps.MatMul / GpuAccelerator"] -->|"NvidiaTensorCore"| WMMA["WMMA PTX (sm_75 / sm_80)"]
     MatMul -->|"Nvidia / OzakiInt8"| CUDA["cuBLAS / Embedded PTX"]
+    MatMul -->|"Amd (HIP COv5)"| HIP["AmdRdnaEngine (.hsaco)"]
     MatMul -->|"Direct3D12"| D3D["D3D12 HLSL Compute"]
     MatMul -->|"Vulkan"| VK["Vulkan 1.3 SPIR-V"]
     MatMul -->|"Cpu"| CPU["AVX-512 / AVX2 / AdvSimd GEMM"]
+
+    Resident["DeviceResidentTensor&lt;T&gt;\n(GpuBuffer&lt;T&gt; v2.0.0)"] -->|"MatMul / FP16 / BF16 / FlashAttn"| MatMul
 
     Model["ILayer / Sequential"] -->|"StateDict.FromLayer"| ST["SafeTensorsSerializer\n(.safetensors Utf8JsonWriter)"]
     Model -->|"OnnxGraphExporter.Export"| ONNX["Binary Protobuf Graph\n(IR v8 / Opset 18 .onnx)"]

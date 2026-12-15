@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Concurrent;
 using System.IO;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
@@ -35,6 +36,7 @@ public static unsafe partial class D3D12GemmKernel
 
     private static readonly D3D12KernelInstance s_default = new(requiredVendorId: null, updateThreadDiagnostics: true);
     private static readonly D3D12KernelInstance s_amd = new(requiredVendorId: 0x1002u, updateThreadDiagnostics: false);
+    private static readonly ConcurrentDictionary<IntPtr, D3D12KernelInstance> s_externalDevices = new();
 
     private const int FenceTimeoutMilliseconds = 10_000;
 
@@ -47,6 +49,11 @@ public static unsafe partial class D3D12GemmKernel
     {
         s_default.Cleanup();
         s_amd.Cleanup();
+        foreach (var kvp in s_externalDevices)
+        {
+            kvp.Value.Cleanup();
+        }
+        s_externalDevices.Clear();
     }
 
     public static string DeviceName => s_default.DeviceName;
@@ -412,6 +419,13 @@ void main(uint3 gId : SV_GroupID, uint3 tId : SV_GroupThreadID)
         public uint VendorId { get; private set; }
         public ID3D12Device? Device => _device;
 
+        public D3D12KernelInstance(ID3D12Device externalDevice)
+            : this(requiredVendorId: null, updateThreadDiagnostics: false)
+        {
+            _device = externalDevice ?? throw new ArgumentNullException(nameof(externalDevice));
+            DeviceName = "Direct3D 12 Compute Device";
+        }
+
         public void Cleanup()
         {
             lock (_lock)
@@ -524,6 +538,11 @@ void main(uint3 gId : SV_GroupID, uint3 tId : SV_GroupThreadID)
                         return false;
                     }
 
+                    if (_device != null)
+                    {
+                        return InitializeExternalDeviceLocked();
+                    }
+
                     return InitializeWindowsCore();
                 }
                 catch (Exception ex)
@@ -620,50 +639,10 @@ void main(uint3 gId : SV_GroupID, uint3 tId : SV_GroupThreadID)
                     return false;
                 }
 
-                var queueDesc = new CommandQueueDescription(CommandListType.Compute);
-                _queue = _device.CreateCommandQueue(queueDesc);
-
-                for (int i = 0; i < _slots.Length; i++)
+                if (!InitializeComputePipelineLocked())
                 {
-                    _slots[i].Allocator = _device.CreateCommandAllocator(CommandListType.Compute);
-                    _slots[i].CommandList = _device.CreateCommandList<ID3D12GraphicsCommandList>(0, CommandListType.Compute, _slots[i].Allocator!);
-                    _slots[i].CommandList!.Close();
-                    _slots[i].FenceValue = 0;
-                }
-                _slotIndex = 0;
-
-                _fence = _device.CreateFence(0);
-                _fenceValue = 0;
-                _fenceEvent = new AutoResetEvent(false);
-
-                // Build root signature
-                var rootParams = new RootParameter[]
-                {
-                    new(new RootConstants(0, 0, 4), ShaderVisibility.All),
-                    new(RootParameterType.ShaderResourceView, new RootDescriptor(0, 0), ShaderVisibility.All),
-                    new(RootParameterType.ShaderResourceView, new RootDescriptor(1, 0), ShaderVisibility.All),
-                    new(RootParameterType.UnorderedAccessView, new RootDescriptor(0, 0), ShaderVisibility.All)
-                };
-
-                _rootSig = _device.CreateRootSignature(new RootSignatureDescription(RootSignatureFlags.None, rootParams), RootSignatureVersion.Version1);
-
-                // Load cached .cso bytecode or compile HLSL once
-                byte[] bytecode = LoadOrCompileShaderBytecode();
-                if (bytecode.Length == 0)
-                {
-                    CleanupHandlesLocked();
-                    _available = false;
-                    _initialized = true;
-                    RecordError(D3D12ExecutionStage.Initialization, new InvalidOperationException("Failed to compile GEMM HLSL compute shader bytecode."));
                     return false;
                 }
-
-                var psoDesc = new ComputePipelineStateDescription
-                {
-                    RootSignature = _rootSig,
-                    ComputeShader = bytecode
-                };
-                _pipelineState = _device.CreateComputePipelineState(psoDesc);
 
                 _available = true;
             }
@@ -687,6 +666,78 @@ void main(uint3 gId : SV_GroupID, uint3 tId : SV_GroupThreadID)
             }
 
             return _available;
+        }
+
+        [SupportedOSPlatform("windows")]
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        private bool InitializeExternalDeviceLocked()
+        {
+            try
+            {
+                _available = InitializeComputePipelineLocked();
+            }
+            catch (Exception ex)
+            {
+                CleanupHandlesLocked();
+                _available = false;
+                RecordError(D3D12ExecutionStage.Initialization, ex);
+            }
+            finally
+            {
+                _initialized = true;
+            }
+
+            return _available;
+        }
+
+        [SupportedOSPlatform("windows")]
+        private bool InitializeComputePipelineLocked()
+        {
+            if (_device == null) return false;
+
+            var queueDesc = new CommandQueueDescription(CommandListType.Compute);
+            _queue = _device.CreateCommandQueue(queueDesc);
+
+            for (int i = 0; i < _slots.Length; i++)
+            {
+                _slots[i].Allocator = _device.CreateCommandAllocator(CommandListType.Compute);
+                _slots[i].CommandList = _device.CreateCommandList<ID3D12GraphicsCommandList>(0, CommandListType.Compute, _slots[i].Allocator!);
+                _slots[i].CommandList!.Close();
+                _slots[i].FenceValue = 0;
+            }
+            _slotIndex = 0;
+
+            _fence = _device.CreateFence(0);
+            _fenceValue = 0;
+            _fenceEvent = new AutoResetEvent(false);
+
+            var rootParams = new RootParameter[]
+            {
+                new(new RootConstants(0, 0, 4), ShaderVisibility.All),
+                new(RootParameterType.ShaderResourceView, new RootDescriptor(0, 0), ShaderVisibility.All),
+                new(RootParameterType.ShaderResourceView, new RootDescriptor(1, 0), ShaderVisibility.All),
+                new(RootParameterType.UnorderedAccessView, new RootDescriptor(0, 0), ShaderVisibility.All)
+            };
+
+            _rootSig = _device.CreateRootSignature(new RootSignatureDescription(RootSignatureFlags.None, rootParams), RootSignatureVersion.Version1);
+
+            byte[] bytecode = LoadOrCompileShaderBytecode();
+            if (bytecode.Length == 0)
+            {
+                CleanupHandlesLocked();
+                _available = false;
+                _initialized = true;
+                RecordError(D3D12ExecutionStage.Initialization, new InvalidOperationException("Failed to compile GEMM HLSL compute shader bytecode."));
+                return false;
+            }
+
+            var psoDesc = new ComputePipelineStateDescription
+            {
+                RootSignature = _rootSig,
+                ComputeShader = bytecode
+            };
+            _pipelineState = _device.CreateComputePipelineState(psoDesc);
+            return true;
         }
 
         public D3D12KernelDiagnostics RecordError(

@@ -1,6 +1,8 @@
 ﻿using System;
+using System.Collections.Concurrent;
 using System.Runtime.InteropServices;
 using System.Threading;
+using Glacier.Gpu.Common;
 using Glacier.Gpu.Drivers;
 using Glacier.Gpu.Engines;
 using Glacier.Tensor.Core;
@@ -16,6 +18,7 @@ public static unsafe class VulkanGemmKernel
 {
     private static readonly VulkanKernelInstance s_default = new(requiredVendorId: null);
     private static readonly VulkanKernelInstance s_amd = new(requiredVendorId: 0x1002u);
+    private static readonly ConcurrentDictionary<IntPtr, ResidentVulkanPipeline> s_residentPipelines = new();
 
     static VulkanGemmKernel()
     {
@@ -24,6 +27,11 @@ public static unsafe class VulkanGemmKernel
 
     private static void CleanupProcessExit()
     {
+        foreach (var kvp in s_residentPipelines)
+        {
+            kvp.Value.Dispose();
+        }
+        s_residentPipelines.Clear();
         s_default.Cleanup();
         s_amd.Cleanup();
     }
@@ -150,6 +158,315 @@ void main() {
 
     public static void ReadbackBufferC(Span<float> c, int m, int n)
         => s_default.ReadbackBufferC(c, m, n);
+
+    /// <summary>
+    /// Executes GEMM directly between device-resident <see cref="DeviceResidentTensor{T}"/> buffers backed by Vulkan <see cref="VulkanDeviceBuffer"/>s.
+    /// Zero host staging is performed; operands must reside on the same <see cref="VulkanContext"/>.
+    /// </summary>
+    public static bool ExecuteResident(DeviceResidentTensor<float> a, DeviceResidentTensor<float> b, DeviceResidentTensor<float> c)
+    {
+        ArgumentNullException.ThrowIfNull(a);
+        ArgumentNullException.ThrowIfNull(b);
+        ArgumentNullException.ThrowIfNull(c);
+
+        if (a.Rank != 2 || b.Rank != 2 || c.Rank != 2)
+            throw new ArgumentException("Vulkan GEMM operands must be Rank 2 matrices.");
+        if (a.Shape[1] != b.Shape[0])
+            throw new ArgumentException($"Inner matrix dimensions mismatch: a.Shape[1] ({a.Shape[1]}) != b.Shape[0] ({b.Shape[0]}).");
+        if (c.Shape[0] != a.Shape[0] || c.Shape[1] != b.Shape[1])
+            throw new ArgumentException($"Result tensor shape [{c.Shape[0]}, {c.Shape[1]}] does not match [{a.Shape[0]}, {b.Shape[1]}].");
+        if (!a.IsContiguous || !b.IsContiguous || !c.IsContiguous)
+            throw new InvalidOperationException("Vulkan resident GEMM requires contiguous tensor layouts.");
+
+        int m = a.Shape[0];
+        int k = a.Shape[1];
+        int n = b.Shape[1];
+        if (m == 0 || k == 0 || n == 0)
+            return true;
+
+        if (a.Buffer.UnderlyingResource is not VulkanDeviceBuffer bufA ||
+            b.Buffer.UnderlyingResource is not VulkanDeviceBuffer bufB ||
+            c.Buffer.UnderlyingResource is not VulkanDeviceBuffer bufC)
+        {
+            return false;
+        }
+
+        if (!ReferenceEquals(bufA.Context, bufB.Context) || !ReferenceEquals(bufA.Context, bufC.Context))
+            throw new NotSupportedException("Vulkan resident GEMM requires all operands to reside on the same VulkanContext.");
+
+        VulkanContext ctx = bufA.Context;
+        ResidentVulkanPipeline runner = s_residentPipelines.GetOrAdd(
+            ctx.DeviceHandle,
+            static (_, context) => new ResidentVulkanPipeline(context),
+            ctx);
+
+        ulong offA = checked((ulong)a.ElementOffset * sizeof(float));
+        ulong offB = checked((ulong)b.ElementOffset * sizeof(float));
+        ulong offC = checked((ulong)c.ElementOffset * sizeof(float));
+        ulong bytesA = checked((ulong)m * (ulong)k * sizeof(float));
+        ulong bytesB = checked((ulong)k * (ulong)n * sizeof(float));
+        ulong bytesC = checked((ulong)m * (ulong)n * sizeof(float));
+
+        return runner.Execute(
+            bufA.BufferHandle, offA, bytesA,
+            bufB.BufferHandle, offB, bytesB,
+            bufC.BufferHandle, offC, bytesC,
+            m, k, n);
+    }
+
+    private sealed class ResidentVulkanPipeline : IDisposable
+    {
+        private const int VkStructureTypeMemoryBarrier = 46;
+        private const uint VkAccessTransferReadBit = 0x00000800u;
+        private const uint VkAccessTransferWriteBit = 0x00001000u;
+        private const uint VkAccessShaderReadBit = 0x00000020u;
+        private const uint VkAccessShaderWriteBit = 0x00000040u;
+        private const uint VkAccessHostReadBit = 0x00002000u;
+        private const uint VkPipelineStageTransferBit = 0x00001000u;
+        private const uint VkPipelineStageComputeShaderBit = 0x00000800u;
+        private const uint VkPipelineStageHostBit = 0x00004000u;
+
+        private readonly VulkanContext _context;
+        private readonly Lock _lock = new();
+        private IntPtr _shaderModule;
+        private IntPtr _descriptorSetLayout;
+        private IntPtr _pipelineLayout;
+        private IntPtr _pipeline;
+        private IntPtr _descriptorPool;
+        private IntPtr _descriptorSet;
+        private bool _initialized;
+        private bool _disposed;
+
+        public ResidentVulkanPipeline(VulkanContext context)
+        {
+            _context = context;
+        }
+
+        private bool EnsureInitializedLocked()
+        {
+            if (_disposed) return false;
+            if (_initialized) return _pipeline != IntPtr.Zero;
+            _initialized = true;
+
+            IntPtr dev = _context.DeviceHandle;
+            if (dev == IntPtr.Zero) return false;
+
+            fixed (byte* pSpv = SpvBytecode)
+            {
+                var smInfo = new VulkanDriver.VkShaderModuleCreateInfo
+                {
+                    sType = VulkanDriver.VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
+                    codeSize = (nuint)SpvBytecode.Length,
+                    pCode = (IntPtr)pSpv
+                };
+                if (VulkanDriver.CreateShaderModule(dev, ref smInfo, IntPtr.Zero, out _shaderModule) != 0 || _shaderModule == IntPtr.Zero)
+                    return false;
+            }
+
+            var bindings = stackalloc VulkanDriver.VkDescriptorSetLayoutBinding[3];
+            for (uint i = 0; i < 3; i++)
+            {
+                bindings[i] = new VulkanDriver.VkDescriptorSetLayoutBinding
+                {
+                    binding = i,
+                    descriptorType = VulkanDriver.VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+                    descriptorCount = 1,
+                    stageFlags = VulkanDriver.VK_SHADER_STAGE_COMPUTE_BIT
+                };
+            }
+
+            var dslInfo = new VulkanDriver.VkDescriptorSetLayoutCreateInfo
+            {
+                sType = VulkanDriver.VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+                bindingCount = 3,
+                pBindings = (IntPtr)bindings
+            };
+            if (VulkanDriver.CreateDescriptorSetLayout(dev, ref dslInfo, IntPtr.Zero, out _descriptorSetLayout) != 0 || _descriptorSetLayout == IntPtr.Zero)
+                return false;
+
+            var pcRange = new VulkanDriver.VkPushConstantRange
+            {
+                stageFlags = VulkanDriver.VK_SHADER_STAGE_COMPUTE_BIT,
+                offset = 0,
+                size = 12
+            };
+            IntPtr pDsl = _descriptorSetLayout;
+            var plInfo = new VulkanDriver.VkPipelineLayoutCreateInfo
+            {
+                sType = VulkanDriver.VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
+                setLayoutCount = 1,
+                pSetLayouts = (IntPtr)(&pDsl),
+                pushConstantRangeCount = 1,
+                pPushConstantRanges = (IntPtr)(&pcRange)
+            };
+            if (VulkanDriver.CreatePipelineLayout(dev, ref plInfo, IntPtr.Zero, out _pipelineLayout) != 0 || _pipelineLayout == IntPtr.Zero)
+                return false;
+
+            IntPtr pMain = Marshal.StringToHGlobalAnsi("main");
+            try
+            {
+                var stageInfo = new VulkanDriver.VkPipelineShaderStageCreateInfo
+                {
+                    sType = VulkanDriver.VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+                    stage = VulkanDriver.VK_SHADER_STAGE_COMPUTE_BIT,
+                    module = _shaderModule,
+                    pName = pMain
+                };
+                var pipeInfo = new VulkanDriver.VkComputePipelineCreateInfo
+                {
+                    sType = VulkanDriver.VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
+                    stage = stageInfo,
+                    layout = _pipelineLayout
+                };
+                var pipes = new IntPtr[1];
+                if (VulkanDriver.CreateComputePipelines(dev, IntPtr.Zero, 1, new[] { pipeInfo }, IntPtr.Zero, pipes) != 0 || pipes[0] == IntPtr.Zero)
+                    return false;
+                _pipeline = pipes[0];
+            }
+            finally
+            {
+                Marshal.FreeHGlobal(pMain);
+            }
+
+            var poolSize = new VulkanDriver.VkDescriptorPoolSize
+            {
+                type = VulkanDriver.VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+                descriptorCount = 3
+            };
+            var poolInfo = new VulkanDriver.VkDescriptorPoolCreateInfo
+            {
+                sType = VulkanDriver.VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
+                maxSets = 1,
+                poolSizeCount = 1,
+                pPoolSizes = (IntPtr)(&poolSize)
+            };
+            if (VulkanDriver.CreateDescriptorPool(dev, ref poolInfo, IntPtr.Zero, out _descriptorPool) != 0 || _descriptorPool == IntPtr.Zero)
+                return false;
+
+            var setAlloc = new VulkanDriver.VkDescriptorSetAllocateInfo
+            {
+                sType = VulkanDriver.VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
+                descriptorPool = _descriptorPool,
+                descriptorSetCount = 1,
+                pSetLayouts = (IntPtr)(&pDsl)
+            };
+            var sets = new IntPtr[1];
+            if (VulkanDriver.AllocateDescriptorSets(dev, ref setAlloc, sets) != 0 || sets[0] == IntPtr.Zero)
+                return false;
+            _descriptorSet = sets[0];
+            return true;
+        }
+
+        public bool Execute(
+            IntPtr handleA, ulong offsetA, ulong rangeA,
+            IntPtr handleB, ulong offsetB, ulong rangeB,
+            IntPtr handleC, ulong offsetC, ulong rangeC,
+            int m, int k, int n)
+        {
+            lock (_lock)
+            {
+                if (!EnsureInitializedLocked())
+                    return false;
+
+                try
+                {
+                    var bufInfos = stackalloc VulkanDriver.VkDescriptorBufferInfo[3];
+                    bufInfos[0] = new() { buffer = handleA, offset = offsetA, range = rangeA };
+                    bufInfos[1] = new() { buffer = handleB, offset = offsetB, range = rangeB };
+                    bufInfos[2] = new() { buffer = handleC, offset = offsetC, range = rangeC };
+
+                    var writes = stackalloc VulkanDriver.VkWriteDescriptorSet[3];
+                    for (uint i = 0; i < 3; i++)
+                    {
+                        writes[i] = new VulkanDriver.VkWriteDescriptorSet
+                        {
+                            sType = VulkanDriver.VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+                            dstSet = _descriptorSet,
+                            dstBinding = i,
+                            dstArrayElement = 0,
+                            descriptorCount = 1,
+                            descriptorType = VulkanDriver.VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+                            pBufferInfo = (IntPtr)(&bufInfos[i])
+                        };
+                    }
+                    VulkanDriver.UpdateDescriptorSets(_context.DeviceHandle, 3, writes, 0, IntPtr.Zero);
+
+                    IntPtr cmd = _context.CommandBufferHandle;
+                    VulkanDriver.Check(VulkanDriver.ResetCommandBuffer(cmd, 0), "vkResetCommandBuffer");
+                    var beginInfo = new VulkanDriver.VkCommandBufferBeginInfo
+                    {
+                        sType = VulkanDriver.VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO
+                    };
+                    VulkanDriver.Check(VulkanDriver.BeginCommandBuffer(cmd, ref beginInfo), "vkBeginCommandBuffer");
+
+                    var inBarrier = new VulkanDriver.VkMemoryBarrier
+                    {
+                        sType = VkStructureTypeMemoryBarrier,
+                        srcAccessMask = VkAccessTransferWriteBit | VkAccessShaderWriteBit,
+                        dstAccessMask = VkAccessShaderReadBit
+                    };
+                    VulkanDriver.CmdPipelineBarrier(cmd, VkPipelineStageTransferBit | VkPipelineStageComputeShaderBit, VkPipelineStageComputeShaderBit, 0, 1, &inBarrier, 0, IntPtr.Zero, 0, IntPtr.Zero);
+
+                    VulkanDriver.CmdBindPipeline(cmd, VulkanDriver.VK_PIPELINE_BIND_POINT_COMPUTE, _pipeline);
+                    IntPtr boundSet = _descriptorSet;
+                    VulkanDriver.CmdBindDescriptorSets(cmd, VulkanDriver.VK_PIPELINE_BIND_POINT_COMPUTE, _pipelineLayout, 0, 1, &boundSet, 0, IntPtr.Zero);
+
+                    uint* pPush = stackalloc uint[3];
+                    pPush[0] = (uint)m;
+                    pPush[1] = (uint)k;
+                    pPush[2] = (uint)n;
+                    VulkanDriver.CmdPushConstants(cmd, _pipelineLayout, VulkanDriver.VK_SHADER_STAGE_COMPUTE_BIT, 0, 12, (IntPtr)pPush);
+
+                    uint gridX = (uint)(((long)n + 63L) / 64L);
+                    uint gridY = (uint)(((long)m + 63L) / 64L);
+                    VulkanDriver.CmdDispatch(cmd, gridX, gridY, 1);
+
+                    var outBarrier = new VulkanDriver.VkMemoryBarrier
+                    {
+                        sType = VkStructureTypeMemoryBarrier,
+                        srcAccessMask = VkAccessShaderWriteBit,
+                        dstAccessMask = VkAccessShaderReadBit | VkAccessTransferReadBit | VkAccessHostReadBit
+                    };
+                    VulkanDriver.CmdPipelineBarrier(cmd, VkPipelineStageComputeShaderBit, VkPipelineStageComputeShaderBit | VkPipelineStageTransferBit | VkPipelineStageHostBit, 0, 1, &outBarrier, 0, IntPtr.Zero, 0, IntPtr.Zero);
+
+                    VulkanDriver.Check(VulkanDriver.EndCommandBuffer(cmd), "vkEndCommandBuffer");
+                    IntPtr* pCmds = stackalloc IntPtr[1] { cmd };
+                    var submitInfo = new VulkanDriver.VkSubmitInfo
+                    {
+                        sType = VulkanDriver.VK_STRUCTURE_TYPE_SUBMIT_INFO,
+                        commandBufferCount = 1,
+                        pCommandBuffers = (IntPtr)pCmds
+                    };
+                    VulkanDriver.Check(VulkanDriver.QueueSubmit(_context.QueueHandle, 1, ref submitInfo, IntPtr.Zero), "vkQueueSubmit");
+                    _context.Synchronize();
+                    return true;
+                }
+                catch
+                {
+                    return false;
+                }
+            }
+        }
+
+        public void Dispose()
+        {
+            lock (_lock)
+            {
+                if (_disposed) return;
+                _disposed = true;
+                IntPtr dev = _context.DeviceHandle;
+                if (dev != IntPtr.Zero)
+                {
+                    try { _context.Synchronize(); } catch (Exception ex) { _ = ex; }
+                    if (_descriptorPool != IntPtr.Zero) { VulkanDriver.DestroyDescriptorPool(dev, _descriptorPool, IntPtr.Zero); _descriptorPool = IntPtr.Zero; }
+                    if (_pipeline != IntPtr.Zero) { VulkanDriver.DestroyPipeline(dev, _pipeline, IntPtr.Zero); _pipeline = IntPtr.Zero; }
+                    if (_pipelineLayout != IntPtr.Zero) { VulkanDriver.DestroyPipelineLayout(dev, _pipelineLayout, IntPtr.Zero); _pipelineLayout = IntPtr.Zero; }
+                    if (_descriptorSetLayout != IntPtr.Zero) { VulkanDriver.DestroyDescriptorSetLayout(dev, _descriptorSetLayout, IntPtr.Zero); _descriptorSetLayout = IntPtr.Zero; }
+                    if (_shaderModule != IntPtr.Zero) { VulkanDriver.DestroyShaderModule(dev, _shaderModule, IntPtr.Zero); _shaderModule = IntPtr.Zero; }
+                }
+            }
+        }
+    }
 
     private sealed class VulkanKernelInstance(uint? requiredVendorId)
     {

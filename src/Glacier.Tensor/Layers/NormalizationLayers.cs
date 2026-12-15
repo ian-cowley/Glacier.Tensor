@@ -79,15 +79,16 @@ internal static unsafe class BatchNormCore
                 pMean[c] = (float)mean;
                 pInvStd[c] = invStd;
 
-                if (training && trackRunningStats && runningMean != null && runningVar != null)
+                bool updateStats = training && trackRunningStats && runningMean != null && runningVar != null && !CheckpointScope.IsRecomputing;
+                if (updateStats)
                 {
                     double unbiasedVar = m > 1 ? (sq / (m - 1)) : var;
-                    runningMean.AsSpan()[c] = (1.0f - momentum) * runningMean.AsSpan()[c] + momentum * (float)mean;
-                    runningVar.AsSpan()[c] = (1.0f - momentum) * runningVar.AsSpan()[c] + momentum * (float)unbiasedVar;
+                    runningMean!.AsSpan()[c] = (1.0f - momentum) * runningMean.AsSpan()[c] + momentum * (float)mean;
+                    runningVar!.AsSpan()[c] = (1.0f - momentum) * runningVar.AsSpan()[c] + momentum * (float)unbiasedVar;
                 }
             }
 
-            if (training && trackRunningStats)
+            if (training && trackRunningStats && !CheckpointScope.IsRecomputing)
             {
                 numBatchesTracked++;
             }

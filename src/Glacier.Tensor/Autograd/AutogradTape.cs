@@ -19,7 +19,30 @@ public sealed class AutogradTape : IDisposable
     [ThreadStatic]
     private static Stack<AutogradTape>? t_tapeStack;
 
-    public static AutogradTape? Current => t_tapeStack is { Count: > 0 } stack ? stack.Peek() : null;
+    [ThreadStatic]
+    private static int t_suppressDepth;
+
+    public static AutogradTape? Current => t_suppressDepth > 0
+        ? null
+        : (t_tapeStack is { Count: > 0 } stack ? stack.Peek() : null);
+
+    internal static SuppressionScope SuppressRecordingScope() => new();
+
+    internal readonly struct SuppressionScope : IDisposable
+    {
+        public SuppressionScope()
+        {
+            t_suppressDepth++;
+        }
+
+        public void Dispose()
+        {
+            if (t_suppressDepth > 0)
+            {
+                t_suppressDepth--;
+            }
+        }
+    }
 
     internal bool IsExecutingBackward { get; private set; }
 
@@ -894,6 +917,21 @@ public sealed class AutogradTape : IDisposable
                         }
                         break;
                     }
+                    case AutogradOp.Checkpoint:
+                    {
+                        if (entry.Context is CheckpointTapeContext ckpt)
+                        {
+                            ExecuteCheckpointBackward(
+                                ckpt,
+                                dY,
+                                prevBackward,
+                                _scratchArena,
+                                intermediateOutputs,
+                                passGrads,
+                                seedTarget);
+                        }
+                        break;
+                    }
                 }
             }
         }
@@ -912,6 +950,111 @@ public sealed class AutogradTape : IDisposable
         {
             _entries.Clear();
             ReleaseOwnedIntermediates();
+        }
+    }
+
+    private static void ExecuteCheckpointBackward(
+        CheckpointTapeContext ckpt,
+        Tensor<float> dY,
+        bool prevBackward,
+        AutogradScratchArena scratchArena,
+        HashSet<Tensor<float>> intermediateOutputs,
+        Dictionary<Tensor<float>, Tensor<float>> passGrads,
+        Tensor<float> seedTarget)
+    {
+        int inputCount = ckpt.Inputs.Length;
+        var uniqueIntermediates = new List<(Tensor<float> Tensor, Tensor<float>? SavedGrad, bool SavedReqGrad, Tensor<float> TempGrad)>(inputCount);
+        var seen = new HashSet<Tensor<float>>(ReferenceEqualityComparer.Instance);
+
+        Tensor<float>? recomputedOut = null;
+        Tensor<float>? seedGrad = null;
+        bool disposeRecomputed = false;
+
+        try
+        {
+            for (int idx = 0; idx < inputCount; idx++)
+            {
+                var inp = ckpt.Inputs[idx];
+                if (!seen.Add(inp)) continue;
+
+                if (intermediateOutputs.Contains(inp))
+                {
+                    var tempGrad = new Tensor<float>(inp.Shape);
+                    uniqueIntermediates.Add((inp, inp.Grad, inp.RequiresGrad, tempGrad));
+                    inp.Grad = tempGrad;
+                    inp.RequiresGrad = true;
+                }
+            }
+
+            using (new CheckpointScope(ckpt.Seed, isRecompute: true))
+            using (var localTape = new AutogradTape())
+            {
+                recomputedOut = ckpt.RecomputeFn(ckpt.Inputs);
+
+                bool isIdentity = false;
+                for (int idx = 0; idx < inputCount; idx++)
+                {
+                    if (ReferenceEquals(recomputedOut, ckpt.Inputs[idx]))
+                    {
+                        isIdentity = true;
+                        break;
+                    }
+                }
+
+                if (isIdentity)
+                {
+                    disposeRecomputed = false;
+                    // Identity: restore grads first, then route dY directly to outer tape
+                    for (int i = 0; i < uniqueIntermediates.Count; i++)
+                    {
+                        var item = uniqueIntermediates[i];
+                        item.Tensor.Grad = item.SavedGrad;
+                        item.Tensor.RequiresGrad = item.SavedReqGrad;
+                        if (ReferenceEquals(recomputedOut, item.Tensor))
+                        {
+                            AccumulateTarget(item.Tensor, dY, prevBackward, scratchArena, intermediateOutputs, passGrads, seedTarget);
+                        }
+                        item.TempGrad.Dispose();
+                    }
+                    uniqueIntermediates.Clear();
+                    return;
+                }
+
+                disposeRecomputed = true;
+                seedGrad = new Tensor<float>(dY.Shape);
+                Tensor<float>.CopyElements(dY, seedGrad);
+                recomputedOut.Grad = seedGrad;
+                localTape.Backward(recomputedOut, retainGraph: false);
+            }
+
+            for (int i = 0; i < uniqueIntermediates.Count; i++)
+            {
+                var item = uniqueIntermediates[i];
+                item.Tensor.Grad = item.SavedGrad;
+                item.Tensor.RequiresGrad = item.SavedReqGrad;
+                AccumulateTarget(item.Tensor, item.TempGrad, prevBackward, scratchArena, intermediateOutputs, passGrads, seedTarget);
+                item.TempGrad.Dispose();
+            }
+            uniqueIntermediates.Clear();
+        }
+        finally
+        {
+            for (int i = 0; i < uniqueIntermediates.Count; i++)
+            {
+                var item = uniqueIntermediates[i];
+                item.Tensor.Grad = item.SavedGrad;
+                item.Tensor.RequiresGrad = item.SavedReqGrad;
+                item.TempGrad.Dispose();
+            }
+            if (recomputedOut != null)
+            {
+                recomputedOut.Grad = null;
+                if (disposeRecomputed)
+                {
+                    recomputedOut.Dispose();
+                }
+            }
+            seedGrad?.Dispose();
         }
     }
 
@@ -1212,6 +1355,7 @@ public sealed class AutogradTape : IDisposable
     {
         _entries.Clear();
         ReleaseOwnedIntermediates();
+        _scratchArena.BeginPass();
     }
 
     public void Dispose()
