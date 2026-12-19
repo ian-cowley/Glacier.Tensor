@@ -25,6 +25,7 @@ public static unsafe class SimdMath
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static float FastExpNonPositiveScalar(float x)
     {
+        if (float.IsNaN(x)) return x;
         if (x < UnderflowThreshold) return 0f;
         if (x > 0f) x = 0f;
 
@@ -55,7 +56,8 @@ public static unsafe class SimdMath
         var p = EvaluateExpPolyAvx512(r);
         var expBits = Vector512.ShiftLeft(Vector512.Add(k, Vector512.Create(127)), 23);
         var result = Vector512.Multiply(p, Vector512.AsSingle(expBits));
-        return Vector512.ConditionalSelect(Vector512.LessThan(x, vUnderflow), vZero, result);
+        result = Vector512.ConditionalSelect(Vector512.LessThan(x, vUnderflow), vZero, result);
+        return Vector512.ConditionalSelect(Vector512.Equals(x, x), result, x);
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -76,7 +78,8 @@ public static unsafe class SimdMath
         var p = EvaluateExpPolyAvx2(r);
         var expBits = Vector256.ShiftLeft(Vector256.Add(k, Vector256.Create(127)), 23);
         var result = Vector256.Multiply(p, Vector256.AsSingle(expBits));
-        return Vector256.ConditionalSelect(Vector256.LessThan(x, vUnderflow), vZero, result);
+        result = Vector256.ConditionalSelect(Vector256.LessThan(x, vUnderflow), vZero, result);
+        return Vector256.ConditionalSelect(Vector256.Equals(x, x), result, x);
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -97,7 +100,8 @@ public static unsafe class SimdMath
         var p = EvaluateExpPolyVector128(r);
         var expBits = Vector128.ShiftLeft(Vector128.Add(k, Vector128.Create(127)), 23);
         var result = Vector128.Multiply(p, Vector128.AsSingle(expBits));
-        return Vector128.ConditionalSelect(Vector128.LessThan(x, vUnderflow), vZero, result);
+        result = Vector128.ConditionalSelect(Vector128.LessThan(x, vUnderflow), vZero, result);
+        return Vector128.ConditionalSelect(Vector128.Equals(x, x), result, x);
     }
 
     // -------------------------------------------------------------------------
@@ -107,6 +111,7 @@ public static unsafe class SimdMath
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static float FastExpScalar(float x)
     {
+        if (float.IsNaN(x)) return x;
         if (x < UnderflowThreshold) return 0f;
         if (x > OverflowThreshold) return float.PositiveInfinity;
 
@@ -146,7 +151,8 @@ public static unsafe class SimdMath
         var s2 = Vector512.AsSingle(Vector512.ShiftLeft(Vector512.Add(kRem, bias), 23));
         var result = Vector512.Multiply(Vector512.Multiply(p, s1), s2);
         result = Vector512.ConditionalSelect(Vector512.LessThan(x, vUnderflow), vZero, result);
-        return Vector512.ConditionalSelect(Vector512.GreaterThan(x, vOverflow), Vector512.Create(float.PositiveInfinity), result);
+        result = Vector512.ConditionalSelect(Vector512.GreaterThan(x, vOverflow), Vector512.Create(float.PositiveInfinity), result);
+        return Vector512.ConditionalSelect(Vector512.Equals(x, x), result, x);
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -173,7 +179,8 @@ public static unsafe class SimdMath
         var s2 = Vector256.AsSingle(Vector256.ShiftLeft(Vector256.Add(kRem, bias), 23));
         var result = Vector256.Multiply(Vector256.Multiply(p, s1), s2);
         result = Vector256.ConditionalSelect(Vector256.LessThan(x, vUnderflow), vZero, result);
-        return Vector256.ConditionalSelect(Vector256.GreaterThan(x, vOverflow), Vector256.Create(float.PositiveInfinity), result);
+        result = Vector256.ConditionalSelect(Vector256.GreaterThan(x, vOverflow), Vector256.Create(float.PositiveInfinity), result);
+        return Vector256.ConditionalSelect(Vector256.Equals(x, x), result, x);
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -200,7 +207,8 @@ public static unsafe class SimdMath
         var s2 = Vector128.AsSingle(Vector128.ShiftLeft(Vector128.Add(kRem, bias), 23));
         var result = Vector128.Multiply(Vector128.Multiply(p, s1), s2);
         result = Vector128.ConditionalSelect(Vector128.LessThan(x, vUnderflow), vZero, result);
-        return Vector128.ConditionalSelect(Vector128.GreaterThan(x, vOverflow), Vector128.Create(float.PositiveInfinity), result);
+        result = Vector128.ConditionalSelect(Vector128.GreaterThan(x, vOverflow), Vector128.Create(float.PositiveInfinity), result);
+        return Vector128.ConditionalSelect(Vector128.Equals(x, x), result, x);
     }
 
     // -------------------------------------------------------------------------

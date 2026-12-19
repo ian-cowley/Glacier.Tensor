@@ -71,6 +71,7 @@ dotnet test Glacier.Tensor.slnx -c Release
 
 ## Next Steps
 
+- Continue to [Tutorial 02: Glacier.Tensor v2.0 Deep Dive](02_v2_deep_dive.md) for zero-copy strided/broadcast views, `Half`/`BFloat16`, `FlashAttentionKernels`, `CheckpointScope`, and `GpuBuffer<T>`/`DeviceSync`.
 - Read the [User Manual](../manual.md) for broadcasting rules, `AmpContext` mixed precision (`Half`/`BFloat16`), `CheckpointScope`, fused FlashAttention, `MultiHeadAttention`, `LSTM`/`GRU`, and multi-backend `DeviceResidentTensor<T>`.
 - Review [Architecture](../architecture.md) to inspect unmanaged reference counting, slab reuse, and the `[ThreadStatic]` autograd tape stack.
 - Check [Benchmarks](../benchmarks.md) for CPU SIMD, CUDA, AMD HIP, Vulkan, D3D12, FP16/BF16, FlashAttention, and Ozaki-II FP64 GEMM numbers.

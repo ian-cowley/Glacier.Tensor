@@ -24,7 +24,7 @@ internal static unsafe class CudaTensorV2Module
     private const string Sm80ResourceSuffix = "glacier_tensor_sm80.ptx";
 
     private static readonly Lock s_initLock = new();
-    private static bool s_initialized;
+    private static volatile bool s_initialized;
     private static bool s_available;
     private static bool s_hasSm80Bf16;
 

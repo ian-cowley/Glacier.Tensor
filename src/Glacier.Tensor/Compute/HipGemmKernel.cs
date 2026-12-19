@@ -24,7 +24,7 @@ internal static unsafe class HipGemmKernel
     private const string EmbeddedHsacoSuffix = "glacier_tensor_kernels.hsaco";
 
     private static readonly Lock s_lock = new();
-    private static bool s_initialized;
+    private static volatile bool s_initialized;
     private static bool s_available;
     private static AmdRdnaEngine? s_engine;
     private static IntPtr s_module;

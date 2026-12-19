@@ -234,7 +234,7 @@ void main() {
         private IntPtr _pipeline;
         private IntPtr _descriptorPool;
         private IntPtr _descriptorSet;
-        private bool _initialized;
+        private volatile bool _initialized;
         private bool _disposed;
 
         public ResidentVulkanPipeline(VulkanContext context)
@@ -363,6 +363,7 @@ void main() {
             IntPtr handleC, ulong offsetC, ulong rangeC,
             int m, int k, int n)
         {
+            lock (_context)
             lock (_lock)
             {
                 if (!EnsureInitializedLocked())
@@ -488,7 +489,7 @@ void main() {
 
         private readonly uint? _requiredVendorId = requiredVendorId;
         private readonly Lock _lock = new();
-        private bool _initialized;
+        private volatile bool _initialized;
         private bool _available;
 
         private VulkanContext? _context;
@@ -1154,8 +1155,15 @@ void main() {
             ArgumentOutOfRangeException.ThrowIfNegative(k);
             ArgumentOutOfRangeException.ThrowIfNegative(n);
 
-            ulong bytesA = checked((ulong)m * (ulong)k * sizeof(float));
-            ulong bytesB = checked((ulong)k * (ulong)n * sizeof(float));
+            long elemsA = checked((long)m * k);
+            long elemsB = checked((long)k * n);
+            if (a.Length < elemsA)
+                throw new ArgumentException($"Input span A length {a.Length} is smaller than required {elemsA} ({m}x{k}).", nameof(a));
+            if (b.Length < elemsB)
+                throw new ArgumentException($"Input span B length {b.Length} is smaller than required {elemsB} ({k}x{n}).", nameof(b));
+
+            ulong bytesA = checked((ulong)elemsA * sizeof(float));
+            ulong bytesB = checked((ulong)elemsB * sizeof(float));
             ulong bytesC = checked((ulong)m * (ulong)n * sizeof(float));
 
             if (!EnsureInitialized())
@@ -1241,7 +1249,11 @@ void main() {
             ArgumentOutOfRangeException.ThrowIfNegative(m);
             ArgumentOutOfRangeException.ThrowIfNegative(n);
 
-            ulong bytesC = checked((ulong)m * (ulong)n * sizeof(float));
+            long elemsC = checked((long)m * n);
+            if (c.Length < elemsC)
+                throw new ArgumentException($"Output span C length {c.Length} is smaller than required {elemsC} ({m}x{n}).", nameof(c));
+
+            ulong bytesC = checked((ulong)elemsC * sizeof(float));
             if (bytesC == 0) return;
 
             lock (_lock)

@@ -22,7 +22,7 @@ namespace Glacier.Tensor.Compute;
 public static unsafe partial class GpuAccelerator
 {
     private static readonly Lock s_initLock = new();
-    private static bool s_nvidiaInitialized;
+    private static volatile bool s_nvidiaInitialized;
     private static bool s_nvidiaAvailable;
     private static IntPtr s_cuContext;
     private static IntPtr s_cuModule;
@@ -217,6 +217,8 @@ public static unsafe partial class GpuAccelerator
         int fnRes = CuDriver.ModuleGetFunction(out s_cuGemmFn, s_cuModule, "fast_gemm_fp32");
         if (fnRes != 0)
         {
+            CuDriver.ModuleUnload(s_cuModule);
+            s_cuModule = IntPtr.Zero;
             return false;
         }
 

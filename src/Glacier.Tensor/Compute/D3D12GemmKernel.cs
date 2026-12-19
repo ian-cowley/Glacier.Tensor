@@ -379,7 +379,7 @@ void main(uint3 gId : SV_GroupID, uint3 tId : SV_GroupThreadID)
         private readonly uint? _requiredVendorId = requiredVendorId;
         private readonly bool _updateThreadDiagnostics = updateThreadDiagnostics;
         private readonly Lock _lock = new();
-        private bool _initialized;
+        private volatile bool _initialized;
         private bool _available;
 
         private IDXGIFactory4? _factory;
@@ -1136,8 +1136,15 @@ void main(uint3 gId : SV_GroupID, uint3 tId : SV_GroupThreadID)
             ArgumentOutOfRangeException.ThrowIfNegative(k);
             ArgumentOutOfRangeException.ThrowIfNegative(n);
 
-            ulong bytesA = checked((ulong)m * (ulong)k * sizeof(float));
-            ulong bytesB = checked((ulong)k * (ulong)n * sizeof(float));
+            long elemsA = checked((long)m * k);
+            long elemsB = checked((long)k * n);
+            if (a.Length < elemsA)
+                throw new ArgumentException($"Input span A length {a.Length} is smaller than required {elemsA} ({m}x{k}).", nameof(a));
+            if (b.Length < elemsB)
+                throw new ArgumentException($"Input span B length {b.Length} is smaller than required {elemsB} ({k}x{n}).", nameof(b));
+
+            ulong bytesA = checked((ulong)elemsA * sizeof(float));
+            ulong bytesB = checked((ulong)elemsB * sizeof(float));
             ulong bytesC = checked((ulong)m * (ulong)n * sizeof(float));
 
             if (!EnsureInitialized())
@@ -1188,7 +1195,11 @@ void main(uint3 gId : SV_GroupID, uint3 tId : SV_GroupThreadID)
             ArgumentOutOfRangeException.ThrowIfNegative(m);
             ArgumentOutOfRangeException.ThrowIfNegative(n);
 
-            ulong bytesC = checked((ulong)m * (ulong)n * sizeof(float));
+            long elemsC = checked((long)m * n);
+            if (c.Length < elemsC)
+                throw new ArgumentException($"Output span C length {c.Length} is smaller than required {elemsC} ({m}x{n}).", nameof(c));
+
+            ulong bytesC = checked((ulong)elemsC * sizeof(float));
             if (_devC == null || _readbackC == null || _mappedReadbackC == null)
                 throw new InvalidOperationException("GPU device buffers not allocated.");
             if (bytesC == 0)

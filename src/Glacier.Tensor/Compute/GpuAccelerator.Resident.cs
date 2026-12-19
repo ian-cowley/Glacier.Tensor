@@ -26,6 +26,16 @@ public static unsafe partial class GpuAccelerator
         ArgumentNullException.ThrowIfNull(b, nameof(b));
         ArgumentNullException.ThrowIfNull(c, nameof(c));
 
+        if (a.Buffer.DeviceType != Glacier.Gpu.Common.GpuDeviceType.NvidiaDiscrete ||
+            b.Buffer.DeviceType != Glacier.Gpu.Common.GpuDeviceType.NvidiaDiscrete ||
+            c.Buffer.DeviceType != Glacier.Gpu.Common.GpuDeviceType.NvidiaDiscrete)
+        {
+            throw new InvalidOperationException("ExecuteNvidiaGemm requires NvidiaDiscrete device-resident tensors.");
+        }
+        if (a.Buffer.DeviceOrdinal != b.Buffer.DeviceOrdinal || a.Buffer.DeviceOrdinal != c.Buffer.DeviceOrdinal)
+        {
+            throw new InvalidOperationException($"ExecuteNvidiaGemm requires matching DeviceOrdinal across operands (got {a.Buffer.DeviceOrdinal}, {b.Buffer.DeviceOrdinal}, {c.Buffer.DeviceOrdinal}).");
+        }
         if (a.Rank != 2 || b.Rank != 2 || c.Rank != 2)
             throw new ArgumentException("All tensors must be Rank 2 matrices.");
         if (!a.IsContiguous || !b.IsContiguous || !c.IsContiguous)
@@ -132,6 +142,16 @@ public static unsafe partial class GpuAccelerator
         ArgumentNullException.ThrowIfNull(b, nameof(b));
         ArgumentNullException.ThrowIfNull(c, nameof(c));
 
+        if (a.Buffer.DeviceType != Glacier.Gpu.Common.GpuDeviceType.NvidiaDiscrete ||
+            b.Buffer.DeviceType != Glacier.Gpu.Common.GpuDeviceType.NvidiaDiscrete ||
+            c.Buffer.DeviceType != Glacier.Gpu.Common.GpuDeviceType.NvidiaDiscrete)
+        {
+            throw new InvalidOperationException("ExecuteNvidiaGemm requires NvidiaDiscrete device-resident tensors.");
+        }
+        if (a.Buffer.DeviceOrdinal != b.Buffer.DeviceOrdinal || a.Buffer.DeviceOrdinal != c.Buffer.DeviceOrdinal)
+        {
+            throw new InvalidOperationException($"ExecuteNvidiaGemm requires matching DeviceOrdinal across operands (got {a.Buffer.DeviceOrdinal}, {b.Buffer.DeviceOrdinal}, {c.Buffer.DeviceOrdinal}).");
+        }
         if (a.Rank != 2 || b.Rank != 2 || c.Rank != 2)
             throw new ArgumentException("All tensors must be Rank 2 matrices.");
         if (!a.IsContiguous || !b.IsContiguous || !c.IsContiguous)

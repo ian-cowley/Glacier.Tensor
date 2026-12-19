@@ -20,7 +20,7 @@ internal static unsafe class CublasDriver
     private const int CUBLAS_GEMM_DEFAULT_TENSOR_OP = 99;
 
     private static readonly object s_loadLock = new();
-    private static bool s_probed;
+    private static volatile bool s_probed;
     private static bool s_available;
     private static IntPtr s_library;
 
