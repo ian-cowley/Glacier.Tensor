@@ -426,6 +426,8 @@ public static unsafe class LossFunctions
         float* pLog = lSrc.DataPointer;
         float* pTgt = tSrc.DataPointer;
         bool isOneHot = targets.ElementCount == (long)batch * classes;
+        if (!isOneHot && targets.ElementCount < batch)
+            throw new ArgumentException($"Class-index targets length {targets.ElementCount} is smaller than batch size {batch}.", nameof(targets));
 
         double totalLoss = 0.0;
 
@@ -497,6 +499,8 @@ public static unsafe class LossFunctions
         float* pTgt = tSrc.DataPointer;
         float* pOut = gDst.DataPointer;
         bool isOneHot = targets.ElementCount == (long)batch * classes;
+        if (!isOneHot && targets.ElementCount < batch)
+            throw new ArgumentException($"Class-index targets length {targets.ElementCount} is smaller than batch size {batch}.", nameof(targets));
         double dScale = (double)dLoss / batch;
 
         for (int b = 0; b < batch; b++)
@@ -544,6 +548,8 @@ public static unsafe class LossFunctions
         float* pLog = lSrc.DataPointer;
         float* pTgt = tSrc.DataPointer;
         bool isOneHot = targets.ElementCount == (long)batch * classes;
+        if (!isOneHot && targets.ElementCount < batch)
+            throw new ArgumentException($"Class-index targets length {targets.ElementCount} is smaller than batch size {batch}.", nameof(targets));
         double totalLoss = 0.0;
         double smoothing = labelSmoothing;
         double smoothVal = smoothing / classes;
@@ -604,6 +610,8 @@ public static unsafe class LossFunctions
         float* pTgt = tSrc.DataPointer;
         float* pOut = gDst.DataPointer;
         bool isOneHot = targets.ElementCount == (long)batch * classes;
+        if (!isOneHot && targets.ElementCount < batch)
+            throw new ArgumentException($"Class-index targets length {targets.ElementCount} is smaller than batch size {batch}.", nameof(targets));
         double smoothing = labelSmoothing;
         double smoothVal = smoothing / classes;
         double dScale = (double)dLoss / batch;
@@ -656,6 +664,8 @@ public static unsafe class LossFunctions
         float* pLog = lSrc.DataPointer;
         float* pTgt = tSrc.DataPointer;
         bool isOneHot = targets.ElementCount == (long)batch * classes;
+        if (!isOneHot && targets.ElementCount < batch)
+            throw new ArgumentException($"Class-index targets length {targets.ElementCount} is smaller than batch size {batch}.", nameof(targets));
         double totalLoss = 0.0;
 
         float[]? rented = classes > 256 ? ArrayPool<float>.Shared.Rent(classes) : null;
@@ -737,6 +747,8 @@ public static unsafe class LossFunctions
         float* pTgt = tSrc.DataPointer;
         float* pOut = gDst.DataPointer;
         bool isOneHot = targets.ElementCount == (long)batch * classes;
+        if (!isOneHot && targets.ElementCount < batch)
+            throw new ArgumentException($"Class-index targets length {targets.ElementCount} is smaller than batch size {batch}.", nameof(targets));
         float scale = (2.0f * dLoss) / batch;
 
         float[]? rented = classes > 256 ? ArrayPool<float>.Shared.Rent(classes) : null;

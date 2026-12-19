@@ -626,8 +626,26 @@ public static unsafe class FlashAttentionKernels
             throw new ArgumentException("Head count mismatch across Query/Key/Value/Output.");
         if (output.Shape[output.Rank - 2] != seqQ || output.Shape[output.Rank - 1] != headDimV)
             throw new ArgumentException("Output tensor shape does not match [..., seqQ, headDimV].");
-        if (attnMask != null && attnMask.Rank is < 2 or > 4)
-            throw new ArgumentException($"Unsupported attention mask rank {attnMask.Rank}; expected 2, 3, or 4.");
+        if (attnMask != null)
+        {
+            if (attnMask.Rank is < 2 or > 4)
+                throw new ArgumentException($"Unsupported attention mask rank {attnMask.Rank}; expected 2, 3, or 4.", nameof(attnMask));
+            int mr = attnMask.Rank;
+            bool ok = mr switch
+            {
+                2 => (attnMask.Shape[0] == 1 || attnMask.Shape[0] == seqQ) &&
+                     (attnMask.Shape[1] == 1 || attnMask.Shape[1] == seqK),
+                3 => (attnMask.Shape[0] == 1 || attnMask.Shape[0] == batch) &&
+                     (attnMask.Shape[1] == 1 || attnMask.Shape[1] == seqQ) &&
+                     (attnMask.Shape[2] == 1 || attnMask.Shape[2] == seqK),
+                _ => (attnMask.Shape[0] == 1 || attnMask.Shape[0] == batch) &&
+                     (attnMask.Shape[1] == 1 || attnMask.Shape[1] == headsQ) &&
+                     (attnMask.Shape[2] == 1 || attnMask.Shape[2] == seqQ) &&
+                     (attnMask.Shape[3] == 1 || attnMask.Shape[3] == seqK)
+            };
+            if (!ok)
+                throw new ArgumentException($"Attention mask shape {attnMask.Shape} is not broadcast-compatible with [{batch}, {headsQ}, {seqQ}, {seqK}].", nameof(attnMask));
+        }
         if (logSumExpOut != null && (logSumExpOut.Rank != 3 || logSumExpOut.Shape[0] != batch || logSumExpOut.Shape[1] != headsQ || logSumExpOut.Shape[2] != seqQ))
             throw new ArgumentException("logSumExpOut shape must be [batch, headsQ, seqQ].", nameof(logSumExpOut));
     }

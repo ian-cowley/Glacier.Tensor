@@ -279,6 +279,8 @@ public static unsafe class ElementwiseKernels
         if (dim < 0) dim += softmaxOutput.Rank;
         if ((uint)dim >= (uint)softmaxOutput.Rank)
             throw new ArgumentOutOfRangeException(nameof(dim));
+        if (!gradOutput.Shape.Equals(softmaxOutput.Shape) || !gradInput.Shape.Equals(softmaxOutput.Shape))
+            throw new ArgumentException("gradOutput, softmaxOutput, and gradInput shapes must match for SoftmaxBackward.");
 
         using var goOwned = (gradOutput.IsContiguous && gradOutput.ElementOffset == 0) ? null : gradOutput.Contiguous();
         using var yOwned = (softmaxOutput.IsContiguous && softmaxOutput.ElementOffset == 0) ? null : softmaxOutput.Contiguous();
@@ -361,6 +363,14 @@ public static unsafe class ElementwiseKernels
         ArgumentNullException.ThrowIfNull(output);
         if (input.Rank == 0)
             throw new ArgumentException("LayerNorm requires Rank >= 1.");
+        if (!input.Shape.Equals(output.Shape))
+            throw new ArgumentException("Input and output shapes must match for LayerNorm.");
+        ArgumentOutOfRangeException.ThrowIfNegative(eps);
+        int normD = input.Shape[input.Rank - 1];
+        if (gamma != null && gamma.ElementCount != normD)
+            throw new ArgumentException($"LayerNorm gamma length {gamma.ElementCount} must equal last dimension {normD}.", nameof(gamma));
+        if (beta != null && beta.ElementCount != normD)
+            throw new ArgumentException($"LayerNorm beta length {beta.ElementCount} must equal last dimension {normD}.", nameof(beta));
 
         using var inOwned = (input.IsContiguous && input.ElementOffset == 0) ? null : input.Contiguous();
         using var outOwned = (output.IsContiguous && output.ElementOffset == 0) ? null : new Tensor<float>(output.Shape);
@@ -421,6 +431,16 @@ public static unsafe class ElementwiseKernels
         ArgumentNullException.ThrowIfNull(gradInput);
         if (input.Rank == 0)
             throw new ArgumentException("LayerNormBackward requires Rank >= 1.");
+        if (!gradOutput.Shape.Equals(input.Shape) || !gradInput.Shape.Equals(input.Shape))
+            throw new ArgumentException("gradOutput, input, and gradInput shapes must match for LayerNormBackward.");
+        ArgumentOutOfRangeException.ThrowIfNegative(eps);
+        int normD = input.Shape[input.Rank - 1];
+        if (gamma != null && gamma.ElementCount != normD)
+            throw new ArgumentException($"LayerNormBackward gamma length {gamma.ElementCount} must equal last dimension {normD}.", nameof(gamma));
+        if (gradGamma != null && gradGamma.ElementCount != normD)
+            throw new ArgumentException($"LayerNormBackward gradGamma length {gradGamma.ElementCount} must equal last dimension {normD}.", nameof(gradGamma));
+        if (gradBeta != null && gradBeta.ElementCount != normD)
+            throw new ArgumentException($"LayerNormBackward gradBeta length {gradBeta.ElementCount} must equal last dimension {normD}.", nameof(gradBeta));
 
         using var goOwned = (gradOutput.IsContiguous && gradOutput.ElementOffset == 0) ? null : gradOutput.Contiguous();
         using var inOwned = (input.IsContiguous && input.ElementOffset == 0) ? null : input.Contiguous();
@@ -682,6 +702,12 @@ public static unsafe class ElementwiseKernels
         ArgumentNullException.ThrowIfNull(output);
         if (input.Rank == 0)
             throw new ArgumentException("RMSNorm requires Rank >= 1.");
+        if (!input.Shape.Equals(output.Shape))
+            throw new ArgumentException("Input and output shapes must match for RMSNorm.");
+        ArgumentOutOfRangeException.ThrowIfNegative(eps);
+        int normD = input.Shape[input.Rank - 1];
+        if (weight != null && weight.ElementCount != normD)
+            throw new ArgumentException($"RMSNorm weight length {weight.ElementCount} must equal last dimension {normD}.", nameof(weight));
 
         using var inOwned = (input.IsContiguous && input.ElementOffset == 0) ? null : input.Contiguous();
         using var outOwned = (output.IsContiguous && output.ElementOffset == 0) ? null : new Tensor<float>(output.Shape);
@@ -738,6 +764,14 @@ public static unsafe class ElementwiseKernels
         ArgumentNullException.ThrowIfNull(gradInput);
         if (input.Rank == 0)
             throw new ArgumentException("RMSNormBackward requires Rank >= 1.");
+        if (!gradOutput.Shape.Equals(input.Shape) || !gradInput.Shape.Equals(input.Shape))
+            throw new ArgumentException("gradOutput, input, and gradInput shapes must match for RMSNormBackward.");
+        ArgumentOutOfRangeException.ThrowIfNegative(eps);
+        int normD = input.Shape[input.Rank - 1];
+        if (weight != null && weight.ElementCount != normD)
+            throw new ArgumentException($"RMSNormBackward weight length {weight.ElementCount} must equal last dimension {normD}.", nameof(weight));
+        if (gradWeight != null && gradWeight.ElementCount != normD)
+            throw new ArgumentException($"RMSNormBackward gradWeight length {gradWeight.ElementCount} must equal last dimension {normD}.", nameof(gradWeight));
 
         using var goOwned = (gradOutput.IsContiguous && gradOutput.ElementOffset == 0) ? null : gradOutput.Contiguous();
         using var inOwned = (input.IsContiguous && input.ElementOffset == 0) ? null : input.Contiguous();

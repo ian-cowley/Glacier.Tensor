@@ -11,7 +11,7 @@ internal static partial class OzakiFp64GemmKernel
 // Based on NVVM 7.0.1
 //
 
-.version 9.5
+.version 8.0
 .target sm_75
 .address_size 64
 

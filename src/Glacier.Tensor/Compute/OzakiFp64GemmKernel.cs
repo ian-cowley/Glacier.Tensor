@@ -29,7 +29,7 @@ internal static unsafe partial class OzakiFp64GemmKernel
     private static readonly OzakiParams[] s_cachedParams = BuildCachedParamsTable();
 
     private static readonly Lock s_moduleLock = new();
-    private static bool s_moduleInitialized;
+    private static volatile bool s_moduleInitialized;
     private static bool s_moduleAvailable;
     private static IntPtr s_cuModule;
     private static IntPtr s_fnShifts;
@@ -290,6 +290,8 @@ internal static unsafe partial class OzakiFp64GemmKernel
                     CuDriver.ModuleGetFunction(out s_fnSliceTrans, s_cuModule, "ozaki_slice_transpose_i8") != 0 ||
                     CuDriver.ModuleGetFunction(out s_fnReconstruct, s_cuModule, "ozaki_crt_reconstruct") != 0)
                 {
+                    _ = CuDriver.ModuleUnload(s_cuModule);
+                    s_cuModule = IntPtr.Zero;
                     s_moduleAvailable = false;
                     s_moduleInitialized = true;
                     return false;
@@ -339,6 +341,12 @@ internal static unsafe partial class OzakiFp64GemmKernel
             return false;
         if (m <= 0 || n <= 0 || k <= 0)
             return true;
+
+        // Guard against cancellation loss at s=14 (log2(P)=109.19, BEff=53) on long inner dimensions.
+        if (modulusCount == MinModulusCount && k >= 1024)
+        {
+            modulusCount = Math.Max(modulusCount, 16);
+        }
 
         IntPtr stream = streamOverride != IntPtr.Zero ? streamOverride : ctx.Stream;
         ctx.OzakiScratch ??= new ScratchState();
