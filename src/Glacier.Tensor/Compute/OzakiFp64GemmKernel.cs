@@ -27,6 +27,7 @@ internal static unsafe partial class OzakiFp64GemmKernel
         [256, 251, 243, 241, 239, 233, 229, 227, 223, 211, 199, 197, 193, 191, 181, 179, 173, 169];
 
     private static readonly OzakiParams[] s_cachedParams = BuildCachedParamsTable();
+    private static readonly double[] s_log2ModProducts = BuildLog2ModProductsTable();
 
     private static readonly Lock s_moduleLock = new();
     private static volatile bool s_moduleInitialized;
@@ -194,6 +195,57 @@ internal static unsafe partial class OzakiFp64GemmKernel
         return table;
     }
 
+    private static double[] BuildLog2ModProductsTable()
+    {
+        var table = new double[MaxModulusCount + 1];
+        for (int s = MinModulusCount; s <= MaxModulusCount; s++)
+        {
+            BigInteger totalMod = BigInteger.One;
+            for (int i = 0; i < s; i++)
+            {
+                totalMod *= AllModuli[i];
+            }
+            table[s] = BigInteger.Log(totalMod, 2.0);
+        }
+        return table;
+    }
+
+    internal static OzakiParams GetCachedParams(int modulusCount)
+    {
+        if (modulusCount < MinModulusCount || modulusCount > MaxModulusCount)
+            throw new ArgumentOutOfRangeException(nameof(modulusCount), $"Modulus count must be between {MinModulusCount} and {MaxModulusCount}.");
+        return s_cachedParams[modulusCount];
+    }
+
+    internal static double GetLog2ModulusProduct(int modulusCount)
+    {
+        if (modulusCount < MinModulusCount || modulusCount > MaxModulusCount)
+            throw new ArgumentOutOfRangeException(nameof(modulusCount), $"Modulus count must be between {MinModulusCount} and {MaxModulusCount}.");
+        return s_log2ModProducts[modulusCount];
+    }
+
+    internal static double ComputeWorstCaseSafeBits(int modulusCount, int k)
+    {
+        ArgumentOutOfRangeException.ThrowIfLessThanOrEqual(k, 0);
+        return (GetLog2ModulusProduct(modulusCount) - 1.0 - Math.Log2(k)) / 2.0;
+    }
+
+    internal static int SelectSafeModulusCount(int requestedModulusCount, int k, double minRequiredSafeBits = 53.0)
+    {
+        if (requestedModulusCount < MinModulusCount || requestedModulusCount > MaxModulusCount)
+            throw new ArgumentOutOfRangeException(nameof(requestedModulusCount), $"Modulus count must be between {MinModulusCount} and {MaxModulusCount}.");
+        ArgumentOutOfRangeException.ThrowIfLessThanOrEqual(k, 0);
+
+        for (int s = requestedModulusCount; s < MaxModulusCount; s++)
+        {
+            if (ComputeWorstCaseSafeBits(s, k) >= minRequiredSafeBits)
+            {
+                return s;
+            }
+        }
+        return MaxModulusCount;
+    }
+
     private static OzakiParams BuildParams(int sCount)
     {
         OzakiParams p = default;
@@ -313,6 +365,15 @@ internal static unsafe partial class OzakiFp64GemmKernel
 
     private static int PadUp(int x, int align) => (x + align - 1) / align * align;
 
+    internal static void ValidateResidentParameters(int modulusCount, int tileSizeMN, int kChunkLimit)
+    {
+        if (modulusCount < MinModulusCount || modulusCount > MaxModulusCount)
+            throw new ArgumentOutOfRangeException(nameof(modulusCount), $"Modulus count must be between {MinModulusCount} and {MaxModulusCount}.");
+        ArgumentOutOfRangeException.ThrowIfLessThanOrEqual(tileSizeMN, 0);
+        ArgumentOutOfRangeException.ThrowIfLessThanOrEqual(kChunkLimit, 0);
+        ArgumentOutOfRangeException.ThrowIfGreaterThan(kChunkLimit, KChunkLimit);
+    }
+
     /// <summary>
     /// Executes Ozaki Scheme II INT8-CRT FP64 GEMM on device pointers:
     /// <c>devC[M, N] = op(devA)[M, K] * op(devB)[K, N]</c>.
@@ -335,18 +396,16 @@ internal static unsafe partial class OzakiFp64GemmKernel
         int kChunkLimit = KChunkLimit)
     {
         ArgumentNullException.ThrowIfNull(ctx);
-        if (modulusCount < MinModulusCount || modulusCount > MaxModulusCount)
-            throw new ArgumentOutOfRangeException(nameof(modulusCount), $"Modulus count must be between {MinModulusCount} and {MaxModulusCount}.");
+        ValidateResidentParameters(modulusCount, tileSizeMN, kChunkLimit);
         if (!IsSupported || devA == IntPtr.Zero || devB == IntPtr.Zero || devC == IntPtr.Zero)
             return false;
         if (m <= 0 || n <= 0 || k <= 0)
             return true;
 
-        // Guard against cancellation loss at s=14 (log2(P)=109.19, BEff=53) on long inner dimensions.
-        if (modulusCount == MinModulusCount && k >= 1024)
-        {
-            modulusCount = Math.Max(modulusCount, 16);
-        }
+        // Guard against high-cancellation precision loss when requested moduli (e.g. s=14 or s=15)
+        // cannot guarantee >= 53 worst-case mantissa bits for the effective inner dimension chunk.
+        int effectiveKChunk = Math.Min(k, kChunkLimit);
+        modulusCount = SelectSafeModulusCount(modulusCount, effectiveKChunk);
 
         IntPtr stream = streamOverride != IntPtr.Zero ? streamOverride : ctx.Stream;
         ctx.OzakiScratch ??= new ScratchState();
