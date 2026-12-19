@@ -1,4 +1,5 @@
 using System;
+using System.Numerics;
 using System.Runtime.CompilerServices;
 using System.Runtime.Intrinsics;
 using System.Runtime.Intrinsics.Arm;
@@ -297,6 +298,12 @@ public static unsafe class SimdMath
             }
             total += Vector256.Sum(accLo + accHi);
         }
+#pragma warning disable SYSLIB5003
+        else if (Sve.IsSupported && count > 0)
+        {
+            return WidenSumSve(data, count);
+        }
+#pragma warning restore SYSLIB5003
         else if (Vector128.IsHardwareAccelerated && count >= Vector128<float>.Count)
         {
             var accLo = Vector128<double>.Zero;
@@ -356,6 +363,12 @@ public static unsafe class SimdMath
             }
             total += Vector256.Sum(accLo + accHi);
         }
+#pragma warning disable SYSLIB5003
+        else if (Sve.IsSupported && count > 0)
+        {
+            return WidenSumSquaresSve(data, count);
+        }
+#pragma warning restore SYSLIB5003
         else if (Vector128.IsHardwareAccelerated && count >= Vector128<float>.Count)
         {
             var accLo = Vector128<double>.Zero;
@@ -379,6 +392,70 @@ public static unsafe class SimdMath
         }
         return total;
     }
+
+#pragma warning disable SYSLIB5003
+    /// <summary>Arm SVE predicated widening FP32-to-FP64 sum.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    public static double WidenSumSve(float* data, int count)
+    {
+        if (!Sve.IsSupported || count <= 0)
+        {
+            double scalar = 0.0;
+            for (int j = 0; j < count; j++) scalar += data[j];
+            return scalar;
+        }
+
+        long n = count;
+        long step32 = (long)Sve.Count32BitElements(SveMaskPattern.All);
+        Vector<double> accEven = Vector<double>.Zero;
+        Vector<double> accOdd = Vector<double>.Zero;
+        Vector<ulong> shift32 = new(32UL);
+        long i = 0;
+        while (i < n)
+        {
+            Vector<float> mask32 = Vector.AsVectorSingle(Sve.CreateWhileLessThanMask32Bit(i, n));
+            Vector<float> v = Sve.LoadVector(mask32, data + i);
+            accEven += Sve.ConvertToDouble(v);
+            accOdd += Sve2.IsSupported
+                ? Sve2.ConvertToDoubleOdd(v)
+                : Sve.ConvertToDouble(Vector.AsVectorSingle(Sve.ShiftRightLogical(Vector.AsVectorUInt64(v), shift32)));
+            i += step32;
+        }
+        return Sve.AddAcross(accEven + accOdd).ToScalar();
+    }
+
+    /// <summary>Arm SVE predicated widening FP32-to-FP64 sum of squares.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    public static double WidenSumSquaresSve(float* data, int count)
+    {
+        if (!Sve.IsSupported || count <= 0)
+        {
+            double scalar = 0.0;
+            for (int j = 0; j < count; j++) { double x = data[j]; scalar += x * x; }
+            return scalar;
+        }
+
+        long n = count;
+        long step32 = (long)Sve.Count32BitElements(SveMaskPattern.All);
+        Vector<double> accEven = Vector<double>.Zero;
+        Vector<double> accOdd = Vector<double>.Zero;
+        Vector<ulong> shift32 = new(32UL);
+        long i = 0;
+        while (i < n)
+        {
+            Vector<float> mask32 = Vector.AsVectorSingle(Sve.CreateWhileLessThanMask32Bit(i, n));
+            Vector<float> v = Sve.LoadVector(mask32, data + i);
+            Vector<double> ev = Sve.ConvertToDouble(v);
+            Vector<double> od = Sve2.IsSupported
+                ? Sve2.ConvertToDoubleOdd(v)
+                : Sve.ConvertToDouble(Vector.AsVectorSingle(Sve.ShiftRightLogical(Vector.AsVectorUInt64(v), shift32)));
+            accEven = Sve.FusedMultiplyAdd(accEven, ev, ev);
+            accOdd = Sve.FusedMultiplyAdd(accOdd, od, od);
+            i += step32;
+        }
+        return Sve.AddAcross(accEven + accOdd).ToScalar();
+    }
+#pragma warning restore SYSLIB5003
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static Vector512<float> EvaluateExpPolyAvx512(Vector512<float> r)
