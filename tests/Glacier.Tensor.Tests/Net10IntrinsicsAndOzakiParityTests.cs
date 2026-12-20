@@ -191,17 +191,20 @@ public sealed unsafe class Net10IntrinsicsAndOzakiParityTests
                 var (src, invScale, zp) = t;
                 var expI8 = new sbyte[src.Length];
                 var actI8 = new sbyte[src.Length];
+                var vec512I8 = new sbyte[src.Length];
                 var vecI8 = new sbyte[src.Length];
                 var avxI8 = new sbyte[src.Length];
                 var sveI8 = new sbyte[src.Length];
 
                 Net10SimdKernels.QuantizeFp32ToInt8SaturatingScalar(src, invScale, expI8);
                 Net10SimdKernels.QuantizeFp32ToInt8Saturating(src, invScale, actI8);
+                Net10SimdKernels.QuantizeFp32ToInt8SaturatingVector512(src, invScale, vec512I8);
                 Net10SimdKernels.QuantizeFp32ToInt8SaturatingVector256(src, invScale, vecI8);
                 Net10SimdKernels.QuantizeFp32ToInt8SaturatingAvx10v2(src, invScale, avxI8);
                 Net10SimdKernels.QuantizeFp32ToInt8SaturatingSve(src, invScale, sveI8);
 
                 if (!expI8.AsSpan().SequenceEqual(actI8)
+                    || !expI8.AsSpan().SequenceEqual(vec512I8)
                     || !expI8.AsSpan().SequenceEqual(vecI8)
                     || !expI8.AsSpan().SequenceEqual(avxI8)
                     || !expI8.AsSpan().SequenceEqual(sveI8))
@@ -211,21 +214,74 @@ public sealed unsafe class Net10IntrinsicsAndOzakiParityTests
 
                 var expU8 = new byte[src.Length];
                 var actU8 = new byte[src.Length];
+                var vec512U8 = new byte[src.Length];
                 var vecU8 = new byte[src.Length];
                 var avxU8 = new byte[src.Length];
                 var sveU8 = new byte[src.Length];
 
                 Net10SimdKernels.QuantizeFp32ToUInt8SaturatingScalar(src, invScale, zp, expU8);
                 Net10SimdKernels.QuantizeFp32ToUInt8Saturating(src, invScale, zp, actU8);
+                Net10SimdKernels.QuantizeFp32ToUInt8SaturatingVector512(src, invScale, zp, vec512U8);
                 Net10SimdKernels.QuantizeFp32ToUInt8SaturatingVector256(src, invScale, zp, vecU8);
                 Net10SimdKernels.QuantizeFp32ToUInt8SaturatingAvx10v2(src, invScale, zp, avxU8);
                 Net10SimdKernels.QuantizeFp32ToUInt8SaturatingSve(src, invScale, zp, sveU8);
 
                 return expU8.AsSpan().SequenceEqual(actU8)
+                    && expU8.AsSpan().SequenceEqual(vec512U8)
                     && expU8.AsSpan().SequenceEqual(vecU8)
                     && expU8.AsSpan().SequenceEqual(avxU8)
                     && expU8.AsSpan().SequenceEqual(sveU8);
             }, iter: 120, seed: "000000000055");
+    }
+
+    [Fact]
+    public void SaturatingQuantize_DeterministicEdgesAndPrimeLengths_BitExactParity()
+    {
+        float[] edgeValues =
+        [
+            float.NaN, BitConverter.UInt32BitsToSingle(0xFFC01234u), float.PositiveInfinity, float.NegativeInfinity,
+            -0.0f, +0.0f, -128.5f, -128.0f, -127.5f, -1.5f, -0.5f, 0.5f, 1.5f, 126.5f, 127.0f, 127.5f,
+            254.5f, 255.0f, 255.5f, -1e30f, 1e30f, -0.49999997f, 0.49999997f, -2.5f, 2.5f, 3.5f, -3.5f,
+            float.Epsilon, -float.Epsilon, 127.4f, 127.6f, -128.4f
+        ];
+
+        foreach (int len in new[] { 0, 1, 7, 8, 15, 16, 31, 32, 33, 63, 64, 129, 2053 })
+        {
+            var src = new float[len];
+            for (int i = 0; i < len; i++)
+                src[i] = edgeValues[i % edgeValues.Length];
+
+            foreach (float invScale in new[] { 1.0f, 0.5f, -1.0f, 0.0f, float.NaN })
+            {
+                var expI8 = new sbyte[len];
+                var v512I8 = new sbyte[len];
+                var v256I8 = new sbyte[len];
+                var autoI8 = new sbyte[len];
+
+                Net10SimdKernels.QuantizeFp32ToInt8SaturatingScalar(src, invScale, expI8);
+                Net10SimdKernels.QuantizeFp32ToInt8SaturatingVector512(src, invScale, v512I8);
+                Net10SimdKernels.QuantizeFp32ToInt8SaturatingVector256(src, invScale, v256I8);
+                Net10SimdKernels.QuantizeFp32ToInt8Saturating(src, invScale, autoI8);
+
+                Assert.Equal(expI8, v512I8);
+                Assert.Equal(expI8, v256I8);
+                Assert.Equal(expI8, autoI8);
+
+                var expU8 = new byte[len];
+                var v512U8 = new byte[len];
+                var v256U8 = new byte[len];
+                var autoU8 = new byte[len];
+
+                Net10SimdKernels.QuantizeFp32ToUInt8SaturatingScalar(src, invScale, 128.0f, expU8);
+                Net10SimdKernels.QuantizeFp32ToUInt8SaturatingVector512(src, invScale, 128.0f, v512U8);
+                Net10SimdKernels.QuantizeFp32ToUInt8SaturatingVector256(src, invScale, 128.0f, v256U8);
+                Net10SimdKernels.QuantizeFp32ToUInt8Saturating(src, invScale, 128.0f, autoU8);
+
+                Assert.Equal(expU8, v512U8);
+                Assert.Equal(expU8, v256U8);
+                Assert.Equal(expU8, autoU8);
+            }
+        }
     }
 
     [Fact]
