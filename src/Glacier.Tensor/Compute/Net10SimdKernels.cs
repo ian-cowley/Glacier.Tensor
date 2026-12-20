@@ -811,6 +811,7 @@ public static unsafe class Net10SimdKernels
         EnsureDestination(source.Length, destination.Length);
         if (Avx10v2.IsSupported) { QuantizeFp32ToInt8SaturatingAvx10v2(source, invScale, destination); return; }
         if (Sve.IsSupported) { QuantizeFp32ToInt8SaturatingSve(source, invScale, destination); return; }
+        if (Vector512.IsHardwareAccelerated && Avx512F.IsSupported && Avx512BW.IsSupported) { QuantizeFp32ToInt8SaturatingVector512(source, invScale, destination); return; }
         if (Vector256.IsHardwareAccelerated) { QuantizeFp32ToInt8SaturatingVector256(source, invScale, destination); return; }
         QuantizeFp32ToInt8SaturatingScalar(source, invScale, destination);
     }
@@ -847,16 +848,68 @@ public static unsafe class Net10SimdKernels
         for (; i <= limit; i += Vector256<float>.Count)
         {
             Vector256<float> v = Vector256.Multiply(Vector256.LoadUnsafe(ref rSrc, (nuint)i), vScale);
+            // Zero-extended bytes in int32 lanes: Narrow truncates low bits cleanly without saturating 0xFF -> 127.
             Vector256<int> q = Avx10v2.ConvertToSByteWithSaturationAndZeroExtendToInt32(v);
-            for (int lane = 0; lane < 8; lane++)
-            {
-                Unsafe.Add(ref rDst, i + lane) = (sbyte)q.GetElement(lane);
-            }
+            Vector128<short> s = Vector128.Narrow(q.GetLower(), q.GetUpper());
+            Vector128<sbyte> b = Vector128.Narrow(s, s);
+            Unsafe.WriteUnaligned(ref Unsafe.As<sbyte, byte>(ref Unsafe.Add(ref rDst, i)), b.AsUInt64().ToScalar());
         }
 
         for (; i < n; i++)
         {
             destination[i] = FloatToSByteSaturating(source[i] * invScale);
+        }
+    }
+
+    /// <summary>x86 AVX-512F+BW saturating FP32-to-INT8 quantization using <c>VPMOVSDB</c>.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    public static void QuantizeFp32ToInt8SaturatingVector512(ReadOnlySpan<float> source, float invScale, Span<sbyte> destination)
+    {
+        EnsureDestination(source.Length, destination.Length);
+        if (!Vector512.IsHardwareAccelerated || !Avx512F.IsSupported || !Avx512BW.IsSupported || source.Length < Vector512<float>.Count)
+        {
+            QuantizeFp32ToInt8SaturatingVector256(source, invScale, destination);
+            return;
+        }
+
+        int n = source.Length;
+        int i = 0;
+        Vector512<float> vScale = Vector512.Create(invScale);
+        Vector512<float> vMin = Vector512.Create(-128.0f);
+        Vector512<float> vMax = Vector512.Create(127.0f);
+        Vector512<float> vZero = Vector512<float>.Zero;
+
+        ref float rSrc = ref MemoryMarshal.GetReference(source);
+        ref sbyte rDst = ref MemoryMarshal.GetReference(destination);
+
+        int limit32 = n - 32;
+        for (; i <= limit32; i += 32)
+        {
+            Vector512<float> v0 = Avx512F.Multiply(Vector512.LoadUnsafe(ref rSrc, (nuint)i), vScale);
+            Vector512<float> v1 = Avx512F.Multiply(Vector512.LoadUnsafe(ref rSrc, (nuint)(i + 16)), vScale);
+            v0 = Vector512.ConditionalSelect(Vector512.Equals(v0, v0), v0, vZero);
+            v1 = Vector512.ConditionalSelect(Vector512.Equals(v1, v1), v1, vZero);
+            v0 = Avx512F.Min(Avx512F.Max(v0, vMin), vMax);
+            v1 = Avx512F.Min(Avx512F.Max(v1, vMin), vMax);
+            Vector512<int> q0 = Avx512F.ConvertToVector512Int32(Avx512F.RoundScale(v0, 0x08));
+            Vector512<int> q1 = Avx512F.ConvertToVector512Int32(Avx512F.RoundScale(v1, 0x08));
+            Avx512F.ConvertToVector128SByteWithSaturation(q0).StoreUnsafe(ref rDst, (nuint)i);
+            Avx512F.ConvertToVector128SByteWithSaturation(q1).StoreUnsafe(ref rDst, (nuint)(i + 16));
+        }
+
+        int limit16 = n - 16;
+        for (; i <= limit16; i += 16)
+        {
+            Vector512<float> v = Avx512F.Multiply(Vector512.LoadUnsafe(ref rSrc, (nuint)i), vScale);
+            v = Vector512.ConditionalSelect(Vector512.Equals(v, v), v, vZero);
+            v = Avx512F.Min(Avx512F.Max(v, vMin), vMax);
+            Vector512<int> q = Avx512F.ConvertToVector512Int32(Avx512F.RoundScale(v, 0x08));
+            Avx512F.ConvertToVector128SByteWithSaturation(q).StoreUnsafe(ref rDst, (nuint)i);
+        }
+
+        if (i < n)
+        {
+            QuantizeFp32ToInt8SaturatingVector256(source.Slice(i), invScale, destination.Slice(i));
         }
     }
 
@@ -912,23 +965,71 @@ public static unsafe class Net10SimdKernels
         Vector256<float> vScale = Vector256.Create(invScale);
         Vector256<float> vMin = Vector256.Create(-128.0f);
         Vector256<float> vMax = Vector256.Create(127.0f);
-        Vector256<float> vZero = Vector256<float>.Zero;
 
         ref float rSrc = ref MemoryMarshal.GetReference(source);
         ref sbyte rDst = ref MemoryMarshal.GetReference(destination);
-        int limit = n - Vector256<float>.Count;
 
-        for (; i <= limit; i += Vector256<float>.Count)
+        if (Avx2.IsSupported)
         {
-            Vector256<float> v = Vector256.Multiply(Vector256.LoadUnsafe(ref rSrc, (nuint)i), vScale);
-            v = Vector256.Round(v, MidpointRounding.ToEven);
-            // Replace NaN with 0 before clamping (Equals(v, v) is false iff NaN).
-            v = Vector256.ConditionalSelect(Vector256.Equals(v, v), v, vZero);
-            v = Vector256.Min(Vector256.Max(v, vMin), vMax);
-            Vector256<int> q = Vector256.ConvertToInt32(v);
-            for (int lane = 0; lane < 8; lane++)
+            int limit32 = n - 32;
+            for (; i <= limit32; i += 32)
             {
-                Unsafe.Add(ref rDst, i + lane) = (sbyte)q.GetElement(lane);
+                Vector256<float> v0 = Avx.Multiply(Vector256.LoadUnsafe(ref rSrc, (nuint)i), vScale);
+                Vector256<float> v1 = Avx.Multiply(Vector256.LoadUnsafe(ref rSrc, (nuint)(i + 8)), vScale);
+                Vector256<float> v2 = Avx.Multiply(Vector256.LoadUnsafe(ref rSrc, (nuint)(i + 16)), vScale);
+                Vector256<float> v3 = Avx.Multiply(Vector256.LoadUnsafe(ref rSrc, (nuint)(i + 24)), vScale);
+
+                // Replace NaN with +0.0f before clamping via ordered comparison mask.
+                v0 = Avx.And(v0, Avx.Compare(v0, v0, FloatComparisonMode.OrderedNonSignaling));
+                v1 = Avx.And(v1, Avx.Compare(v1, v1, FloatComparisonMode.OrderedNonSignaling));
+                v2 = Avx.And(v2, Avx.Compare(v2, v2, FloatComparisonMode.OrderedNonSignaling));
+                v3 = Avx.And(v3, Avx.Compare(v3, v3, FloatComparisonMode.OrderedNonSignaling));
+
+                v0 = Avx.Min(Avx.Max(v0, vMin), vMax);
+                v1 = Avx.Min(Avx.Max(v1, vMin), vMax);
+                v2 = Avx.Min(Avx.Max(v2, vMin), vMax);
+                v3 = Avx.Min(Avx.Max(v3, vMin), vMax);
+
+                Vector256<int> q0 = Avx.ConvertToVector256Int32(Avx.RoundToNearestInteger(v0));
+                Vector256<int> q1 = Avx.ConvertToVector256Int32(Avx.RoundToNearestInteger(v1));
+                Vector256<int> q2 = Avx.ConvertToVector256Int32(Avx.RoundToNearestInteger(v2));
+                Vector256<int> q3 = Avx.ConvertToVector256Int32(Avx.RoundToNearestInteger(v3));
+
+                Vector256<short> s01 = Avx2.PackSignedSaturate(q0, q1);
+                Vector256<short> s23 = Avx2.PackSignedSaturate(q2, q3);
+                s01 = Avx2.Permute4x64(s01.AsInt64(), 0b11_01_10_00).AsInt16();
+                s23 = Avx2.Permute4x64(s23.AsInt64(), 0b11_01_10_00).AsInt16();
+                Vector256<sbyte> b0123 = Avx2.PackSignedSaturate(s01, s23);
+                b0123 = Avx2.Permute4x64(b0123.AsInt64(), 0b11_01_10_00).AsSByte();
+                b0123.StoreUnsafe(ref rDst, (nuint)i);
+            }
+
+            int limit8 = n - 8;
+            for (; i <= limit8; i += 8)
+            {
+                Vector256<float> v = Avx.Multiply(Vector256.LoadUnsafe(ref rSrc, (nuint)i), vScale);
+                v = Avx.And(v, Avx.Compare(v, v, FloatComparisonMode.OrderedNonSignaling));
+                v = Avx.Min(Avx.Max(v, vMin), vMax);
+                Vector256<int> q = Avx.ConvertToVector256Int32(Avx.RoundToNearestInteger(v));
+                Vector128<short> s = Sse2.PackSignedSaturate(q.GetLower(), q.GetUpper());
+                Vector128<sbyte> b = Sse2.PackSignedSaturate(s, s);
+                Unsafe.WriteUnaligned(ref Unsafe.As<sbyte, byte>(ref Unsafe.Add(ref rDst, i)), b.AsUInt64().ToScalar());
+            }
+        }
+        else
+        {
+            Vector256<float> vZero = Vector256<float>.Zero;
+            int limit = n - Vector256<float>.Count;
+            for (; i <= limit; i += Vector256<float>.Count)
+            {
+                Vector256<float> v = Vector256.Multiply(Vector256.LoadUnsafe(ref rSrc, (nuint)i), vScale);
+                v = Vector256.Round(v, MidpointRounding.ToEven);
+                v = Vector256.ConditionalSelect(Vector256.Equals(v, v), v, vZero);
+                v = Vector256.Min(Vector256.Max(v, vMin), vMax);
+                Vector256<int> q = Vector256.ConvertToInt32(v);
+                Vector128<short> s = Vector128.Narrow(q.GetLower(), q.GetUpper());
+                Vector128<sbyte> b = Vector128.Narrow(s, s);
+                Unsafe.WriteUnaligned(ref Unsafe.As<sbyte, byte>(ref Unsafe.Add(ref rDst, i)), b.AsUInt64().ToScalar());
             }
         }
 
@@ -945,6 +1046,7 @@ public static unsafe class Net10SimdKernels
         EnsureDestination(source.Length, destination.Length);
         if (Avx10v2.IsSupported) { QuantizeFp32ToUInt8SaturatingAvx10v2(source, invScale, zeroPoint, destination); return; }
         if (Sve.IsSupported) { QuantizeFp32ToUInt8SaturatingSve(source, invScale, zeroPoint, destination); return; }
+        if (Vector512.IsHardwareAccelerated && Avx512F.IsSupported && Avx512BW.IsSupported) { QuantizeFp32ToUInt8SaturatingVector512(source, invScale, zeroPoint, destination); return; }
         if (Vector256.IsHardwareAccelerated) { QuantizeFp32ToUInt8SaturatingVector256(source, invScale, zeroPoint, destination); return; }
         QuantizeFp32ToUInt8SaturatingScalar(source, invScale, zeroPoint, destination);
     }
@@ -983,15 +1085,66 @@ public static unsafe class Net10SimdKernels
         {
             Vector256<float> v = Vector256.Add(Vector256.Multiply(Vector256.LoadUnsafe(ref rSrc, (nuint)i), vScale), vZp);
             Vector256<int> q = Avx10v2.ConvertToByteWithSaturationAndZeroExtendToInt32(v);
-            for (int lane = 0; lane < 8; lane++)
-            {
-                Unsafe.Add(ref rDst, i + lane) = (byte)q.GetElement(lane);
-            }
+            Vector128<ushort> s = Vector128.Narrow(q.GetLower().AsUInt32(), q.GetUpper().AsUInt32());
+            Vector128<byte> b = Vector128.Narrow(s, s);
+            Unsafe.WriteUnaligned(ref Unsafe.Add(ref rDst, i), b.AsUInt64().ToScalar());
         }
 
         for (; i < n; i++)
         {
             destination[i] = FloatToByteSaturating((source[i] * invScale) + zeroPoint);
+        }
+    }
+
+    /// <summary>x86 AVX-512F+BW saturating FP32-to-UINT8 quantization using <c>VPMOVUSDB</c>.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    public static void QuantizeFp32ToUInt8SaturatingVector512(ReadOnlySpan<float> source, float invScale, float zeroPoint, Span<byte> destination)
+    {
+        EnsureDestination(source.Length, destination.Length);
+        if (!Vector512.IsHardwareAccelerated || !Avx512F.IsSupported || !Avx512BW.IsSupported || source.Length < Vector512<float>.Count)
+        {
+            QuantizeFp32ToUInt8SaturatingVector256(source, invScale, zeroPoint, destination);
+            return;
+        }
+
+        int n = source.Length;
+        int i = 0;
+        Vector512<float> vScale = Vector512.Create(invScale);
+        Vector512<float> vZp = Vector512.Create(zeroPoint);
+        Vector512<float> vZero = Vector512<float>.Zero;
+        Vector512<float> vMax = Vector512.Create(255.0f);
+
+        ref float rSrc = ref MemoryMarshal.GetReference(source);
+        ref byte rDst = ref MemoryMarshal.GetReference(destination);
+
+        int limit32 = n - 32;
+        for (; i <= limit32; i += 32)
+        {
+            Vector512<float> v0 = Avx512F.Add(Avx512F.Multiply(Vector512.LoadUnsafe(ref rSrc, (nuint)i), vScale), vZp);
+            Vector512<float> v1 = Avx512F.Add(Avx512F.Multiply(Vector512.LoadUnsafe(ref rSrc, (nuint)(i + 16)), vScale), vZp);
+            v0 = Vector512.ConditionalSelect(Vector512.Equals(v0, v0), v0, vZero);
+            v1 = Vector512.ConditionalSelect(Vector512.Equals(v1, v1), v1, vZero);
+            v0 = Avx512F.Min(Avx512F.Max(v0, vZero), vMax);
+            v1 = Avx512F.Min(Avx512F.Max(v1, vZero), vMax);
+            Vector512<int> q0 = Avx512F.ConvertToVector512Int32(Avx512F.RoundScale(v0, 0x08));
+            Vector512<int> q1 = Avx512F.ConvertToVector512Int32(Avx512F.RoundScale(v1, 0x08));
+            Avx512F.ConvertToVector128ByteWithSaturation(q0.AsUInt32()).StoreUnsafe(ref rDst, (nuint)i);
+            Avx512F.ConvertToVector128ByteWithSaturation(q1.AsUInt32()).StoreUnsafe(ref rDst, (nuint)(i + 16));
+        }
+
+        int limit16 = n - 16;
+        for (; i <= limit16; i += 16)
+        {
+            Vector512<float> v = Avx512F.Add(Avx512F.Multiply(Vector512.LoadUnsafe(ref rSrc, (nuint)i), vScale), vZp);
+            v = Vector512.ConditionalSelect(Vector512.Equals(v, v), v, vZero);
+            v = Avx512F.Min(Avx512F.Max(v, vZero), vMax);
+            Vector512<int> q = Avx512F.ConvertToVector512Int32(Avx512F.RoundScale(v, 0x08));
+            Avx512F.ConvertToVector128ByteWithSaturation(q.AsUInt32()).StoreUnsafe(ref rDst, (nuint)i);
+        }
+
+        if (i < n)
+        {
+            QuantizeFp32ToUInt8SaturatingVector256(source.Slice(i), invScale, zeroPoint, destination.Slice(i));
         }
     }
 
@@ -1052,18 +1205,66 @@ public static unsafe class Net10SimdKernels
 
         ref float rSrc = ref MemoryMarshal.GetReference(source);
         ref byte rDst = ref MemoryMarshal.GetReference(destination);
-        int limit = n - Vector256<float>.Count;
 
-        for (; i <= limit; i += Vector256<float>.Count)
+        if (Avx2.IsSupported)
         {
-            Vector256<float> v = Vector256.Add(Vector256.Multiply(Vector256.LoadUnsafe(ref rSrc, (nuint)i), vScale), vZp);
-            v = Vector256.Round(v, MidpointRounding.ToEven);
-            v = Vector256.ConditionalSelect(Vector256.Equals(v, v), v, vZero);
-            v = Vector256.Min(Vector256.Max(v, vZero), vMax);
-            Vector256<int> q = Vector256.ConvertToInt32(v);
-            for (int lane = 0; lane < 8; lane++)
+            int limit32 = n - 32;
+            for (; i <= limit32; i += 32)
             {
-                Unsafe.Add(ref rDst, i + lane) = (byte)q.GetElement(lane);
+                Vector256<float> v0 = Avx.Add(Avx.Multiply(Vector256.LoadUnsafe(ref rSrc, (nuint)i), vScale), vZp);
+                Vector256<float> v1 = Avx.Add(Avx.Multiply(Vector256.LoadUnsafe(ref rSrc, (nuint)(i + 8)), vScale), vZp);
+                Vector256<float> v2 = Avx.Add(Avx.Multiply(Vector256.LoadUnsafe(ref rSrc, (nuint)(i + 16)), vScale), vZp);
+                Vector256<float> v3 = Avx.Add(Avx.Multiply(Vector256.LoadUnsafe(ref rSrc, (nuint)(i + 24)), vScale), vZp);
+
+                v0 = Avx.And(v0, Avx.Compare(v0, v0, FloatComparisonMode.OrderedNonSignaling));
+                v1 = Avx.And(v1, Avx.Compare(v1, v1, FloatComparisonMode.OrderedNonSignaling));
+                v2 = Avx.And(v2, Avx.Compare(v2, v2, FloatComparisonMode.OrderedNonSignaling));
+                v3 = Avx.And(v3, Avx.Compare(v3, v3, FloatComparisonMode.OrderedNonSignaling));
+
+                v0 = Avx.Min(Avx.Max(v0, vZero), vMax);
+                v1 = Avx.Min(Avx.Max(v1, vZero), vMax);
+                v2 = Avx.Min(Avx.Max(v2, vZero), vMax);
+                v3 = Avx.Min(Avx.Max(v3, vZero), vMax);
+
+                Vector256<int> q0 = Avx.ConvertToVector256Int32(Avx.RoundToNearestInteger(v0));
+                Vector256<int> q1 = Avx.ConvertToVector256Int32(Avx.RoundToNearestInteger(v1));
+                Vector256<int> q2 = Avx.ConvertToVector256Int32(Avx.RoundToNearestInteger(v2));
+                Vector256<int> q3 = Avx.ConvertToVector256Int32(Avx.RoundToNearestInteger(v3));
+
+                Vector256<ushort> s01 = Avx2.PackUnsignedSaturate(q0, q1);
+                Vector256<ushort> s23 = Avx2.PackUnsignedSaturate(q2, q3);
+                s01 = Avx2.Permute4x64(s01.AsInt64(), 0b11_01_10_00).AsUInt16();
+                s23 = Avx2.Permute4x64(s23.AsInt64(), 0b11_01_10_00).AsUInt16();
+                Vector256<byte> b0123 = Avx2.PackUnsignedSaturate(s01.AsInt16(), s23.AsInt16());
+                b0123 = Avx2.Permute4x64(b0123.AsInt64(), 0b11_01_10_00).AsByte();
+                b0123.StoreUnsafe(ref rDst, (nuint)i);
+            }
+
+            int limit8 = n - 8;
+            for (; i <= limit8; i += 8)
+            {
+                Vector256<float> v = Avx.Add(Avx.Multiply(Vector256.LoadUnsafe(ref rSrc, (nuint)i), vScale), vZp);
+                v = Avx.And(v, Avx.Compare(v, v, FloatComparisonMode.OrderedNonSignaling));
+                v = Avx.Min(Avx.Max(v, vZero), vMax);
+                Vector256<int> q = Avx.ConvertToVector256Int32(Avx.RoundToNearestInteger(v));
+                Vector128<ushort> s = Sse41.PackUnsignedSaturate(q.GetLower(), q.GetUpper());
+                Vector128<byte> b = Sse2.PackUnsignedSaturate(s.AsInt16(), s.AsInt16());
+                Unsafe.WriteUnaligned(ref Unsafe.Add(ref rDst, i), b.AsUInt64().ToScalar());
+            }
+        }
+        else
+        {
+            int limit = n - Vector256<float>.Count;
+            for (; i <= limit; i += Vector256<float>.Count)
+            {
+                Vector256<float> v = Vector256.Add(Vector256.Multiply(Vector256.LoadUnsafe(ref rSrc, (nuint)i), vScale), vZp);
+                v = Vector256.Round(v, MidpointRounding.ToEven);
+                v = Vector256.ConditionalSelect(Vector256.Equals(v, v), v, vZero);
+                v = Vector256.Min(Vector256.Max(v, vZero), vMax);
+                Vector256<int> q = Vector256.ConvertToInt32(v);
+                Vector128<ushort> s = Vector128.Narrow(q.GetLower().AsUInt32(), q.GetUpper().AsUInt32());
+                Vector128<byte> b = Vector128.Narrow(s, s);
+                Unsafe.WriteUnaligned(ref Unsafe.Add(ref rDst, i), b.AsUInt64().ToScalar());
             }
         }
 
