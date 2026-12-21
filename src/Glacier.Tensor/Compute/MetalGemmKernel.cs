@@ -537,7 +537,11 @@ internal static unsafe class MetalGemmKernel
 
             uint b = tgid.z;
             uint h = tgid.y;
-            if (b >= params.batch || h >= params.headsQ || params.headDimK > FA_MAX_D || params.headDimV > FA_MAX_D) {
+            if (b >= params.batch || h >= params.headsQ ||
+                params.headsKv == 0u || params.seqQ == 0u || params.seqK == 0u ||
+                params.headDimK == 0u || params.headDimV == 0u ||
+                params.headDimK > FA_MAX_D || params.headDimV > FA_MAX_D ||
+                (params.headsQ % params.headsKv) != 0u) {
                 return;
             }
 
@@ -975,6 +979,29 @@ internal static unsafe class MetalGemmKernel
         }
     }
 
+    private static bool ValidateFlashAttentionDims(
+        int batch,
+        int headsQ,
+        int headsKv,
+        int seqQ,
+        int seqK,
+        int headDimK,
+        int headDimV)
+    {
+        ArgumentOutOfRangeException.ThrowIfNegative(batch);
+        ArgumentOutOfRangeException.ThrowIfNegative(headsQ);
+        ArgumentOutOfRangeException.ThrowIfNegative(headsKv);
+        ArgumentOutOfRangeException.ThrowIfNegative(seqQ);
+        ArgumentOutOfRangeException.ThrowIfNegative(seqK);
+        ArgumentOutOfRangeException.ThrowIfNegative(headDimK);
+        ArgumentOutOfRangeException.ThrowIfNegative(headDimV);
+
+        return batch > 0 && headsQ > 0 && headsKv > 0 && seqQ > 0 && seqK > 0 &&
+            headDimK > 0 && headDimV > 0 &&
+            headDimK <= MaxGpuHeadDim && headDimV <= MaxGpuHeadDim &&
+            headsQ % headsKv == 0;
+    }
+
     public static bool ExecuteFlashAttentionHost(
         Tensor<float> q,
         Tensor<float> k,
@@ -992,9 +1019,9 @@ internal static unsafe class MetalGemmKernel
         float scale,
         bool isCausal)
     {
-        if (!EnsureInitialized() || s_engine == null || s_psoFlashAttentionF32 == null || s_dummyBuffer == null)
+        if (!ValidateFlashAttentionDims(batch, headsQ, headsKv, seqQ, seqK, headDimK, headDimV))
             return false;
-        if (headDimK > MaxGpuHeadDim || headDimV > MaxGpuHeadDim)
+        if (!EnsureInitialized() || s_engine == null || s_psoFlashAttentionF32 == null || s_dummyBuffer == null)
             return false;
 
         try
@@ -1077,9 +1104,9 @@ internal static unsafe class MetalGemmKernel
         float scale,
         bool isCausal)
     {
-        if (!EnsureInitialized() || s_engine == null || s_psoFlashAttentionF32 == null || s_dummyBuffer == null)
+        if (!ValidateFlashAttentionDims(batch, headsQ, headsKv, seqQ, seqK, headDimK, headDimV))
             return false;
-        if (headDimK > MaxGpuHeadDim || headDimV > MaxGpuHeadDim)
+        if (!EnsureInitialized() || s_engine == null || s_psoFlashAttentionF32 == null || s_dummyBuffer == null)
             return false;
 
         int maskRank = 0, d0 = 0, d1 = 0, d2 = 0, d3 = 0;
@@ -1281,6 +1308,12 @@ internal static unsafe class MetalGemmKernel
     {
         if (s_engine == null || !s_engine.IsInitialized || s_psoFlashAttentionF32 == null)
             return false;
+        if (batch <= 0 || headsQ <= 0 || headsKv <= 0 || seqQ <= 0 || seqK <= 0 ||
+            headDimK <= 0 || headDimV <= 0 || headDimK > MaxGpuHeadDim || headDimV > MaxGpuHeadDim ||
+            headsQ % headsKv != 0)
+        {
+            return false;
+        }
 
         var paramsNative = new FlashAttnParamsNative(
             (uint)batch,
