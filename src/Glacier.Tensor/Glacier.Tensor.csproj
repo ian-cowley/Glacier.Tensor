@@ -14,8 +14,9 @@
 
     <!-- NuGet Package Properties -->
     <PackageId>Glacier.Tensor</PackageId>
-    <Version>2.0.2</Version>
-    <PackageReleaseNotes>v2.0.2: Replaced per-lane scalar extraction in QuantizeFp32ToInt8Saturating* and QuantizeFp32ToUInt8Saturating* with true in-register SIMD packing (Avx512F VPMOVSDB/VPMOVUSDB Vector512 paths, 32-element Avx2.PackSignedSaturate/PackUnsignedSaturate + Permute4x64 Vector256 paths, and Vector128.Narrow for AVX10.2/portable tails), matching scalar NaN->0 and round-to-nearest-even semantics bit-for-bit.</PackageReleaseNotes>
+    <Version>2.1.0</Version>
+    <PackageReleaseNotes>v2.1.0: Added bare-metal Apple Silicon Metal 4 backend with osx-arm64 Native AOT D3D12 isolation; aligned Glacier.Gpu 2.1.0 and Glacier.Polaris 1.2.11 dependencies.
+v2.0.2: Replaced per-lane scalar extraction in QuantizeFp32ToInt8Saturating* and QuantizeFp32ToUInt8Saturating* with true in-register SIMD packing (Avx512F VPMOVSDB/VPMOVUSDB Vector512 paths, 32-element Avx2.PackSignedSaturate/PackUnsignedSaturate + Permute4x64 Vector256 paths, and Vector128.Narrow for AVX10.2/portable tails), matching scalar NaN->0 and round-to-nearest-even semantics bit-for-bit.</PackageReleaseNotes>
     <Authors>Ian Cowley</Authors>
     <Company>Glacier High-Performance Ecosystem</Company>
     <Description>Pure C# N-dimensional strided tensor engine and zero-allocation autograd framework for .NET 10. Native alternative to TensorFlow and PyTorch with cache-blocked AVX-512 GEMM, multi-backend GPU residency (CUDA, AMD HIP, Vulkan, D3D12), native FP16/BF16 GPU GEMM, fused FlashAttention-style tiled attention, gradient checkpointing, and Polaris DataFrame zero-copy ingestion.</Description>
