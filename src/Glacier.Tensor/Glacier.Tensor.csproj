@@ -38,6 +38,10 @@
     <EmbeddedResource Include="Kernels\glacier_tensor_sm80.ptx" />
   </ItemGroup>
 
+  <PropertyGroup Condition="Exists('../../../Glacier.Gpu/src/Glacier.Gpu/Glacier.Gpu.csproj') and '$(UseLocalProjectReferences)' != 'false'">
+    <DefineConstants>$(DefineConstants);USE_LOCAL_GLACIER_GPU</DefineConstants>
+  </PropertyGroup>
+
   <ItemGroup>
     <ProjectReference Include="../../../Glacier.Compute/src/Glacier.Compute/Glacier.Compute.csproj" Condition="Exists('../../../Glacier.Compute/src/Glacier.Compute/Glacier.Compute.csproj') and '$(UseLocalProjectReferences)' != 'false'" />
     <PackageReference Include="Glacier.Compute" Condition="!Exists('../../../Glacier.Compute/src/Glacier.Compute/Glacier.Compute.csproj') or '$(UseLocalProjectReferences)' == 'false'" />

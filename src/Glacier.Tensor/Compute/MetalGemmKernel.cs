@@ -697,7 +697,7 @@ internal static unsafe class MetalGemmKernel
     private static MetalComputePipeline? s_psoGemmBf16Bf16;
     private static MetalComputePipeline? s_psoGemmBf16F32;
     private static MetalComputePipeline? s_psoFlashAttentionF32;
-    private static GpuBuffer<float>? s_dummyBuffer;
+    private static UnifiedMemoryBlock<float>? s_dummyBuffer;
 
     static MetalGemmKernel()
     {
@@ -800,7 +800,7 @@ internal static unsafe class MetalGemmKernel
         s_psoGemmBf16Bf16 = engine.CompilePipeline(MetalTensorKernelSource, "gemm_bf16_bf16");
         s_psoGemmBf16F32 = engine.CompilePipeline(MetalTensorKernelSource, "gemm_bf16_f32");
         s_psoFlashAttentionF32 = engine.CompilePipeline(MetalTensorKernelSource, "flash_attention_fwd_f32");
-        s_dummyBuffer = engine.AllocateSharedBuffer<float>(4);
+        s_dummyBuffer = engine.AllocateUnifiedMemory<float>(4);
         s_engine = engine;
         return true;
     }
@@ -865,14 +865,34 @@ internal static unsafe class MetalGemmKernel
 
         try
         {
-            IntPtr hA = MetalComputeEngine.GetBufferHandle(a.Buffer);
-            IntPtr hB = MetalComputeEngine.GetBufferHandle(b.Buffer);
-            IntPtr hC = MetalComputeEngine.GetBufferHandle(c.Buffer);
-            nuint offA = checked((nuint)((ulong)a.ElementOffset * (ulong)sizeof(TA)));
-            nuint offB = checked((nuint)((ulong)b.ElementOffset * (ulong)sizeof(TB)));
-            nuint offC = checked((nuint)((ulong)c.ElementOffset * (ulong)sizeof(TC)));
+            if (TryGetMetalBufferHandle(a.Buffer, out IntPtr hA) &&
+                TryGetMetalBufferHandle(b.Buffer, out IntPtr hB) &&
+                TryGetMetalBufferHandle(c.Buffer, out IntPtr hC))
+            {
+                nuint offA = checked((nuint)((ulong)a.ElementOffset * (ulong)sizeof(TA)));
+                nuint offB = checked((nuint)((ulong)b.ElementOffset * (ulong)sizeof(TB)));
+                nuint offC = checked((nuint)((ulong)c.ElementOffset * (ulong)sizeof(TC)));
+                return LaunchGemm(pso, hA, offA, hB, offB, hC, offC, (uint)m, (uint)n, (uint)k, transposeA, transposeB);
+            }
 
-            return LaunchGemm(pso, hA, offA, hB, offB, hC, offC, (uint)m, (uint)n, (uint)k, transposeA, transposeB);
+            // Compatibility path when built against published Glacier.Gpu 2.0.0 (prior to GetBufferHandle).
+            if (a.DevicePointer == IntPtr.Zero || b.DevicePointer == IntPtr.Zero || c.DevicePointer == IntPtr.Zero)
+                return false;
+
+            int countA = checked((int)a.ElementCount);
+            int countB = checked((int)b.ElementCount);
+            int countC = checked((int)c.ElementCount);
+            using var uA = s_engine.AllocateUnifiedMemory<TA>(countA);
+            using var uB = s_engine.AllocateUnifiedMemory<TB>(countB);
+            using var uC = s_engine.AllocateUnifiedMemory<TC>(countC);
+            new ReadOnlySpan<TA>((void*)a.DevicePointer, countA).CopyTo(uA.Span);
+            new ReadOnlySpan<TB>((void*)b.DevicePointer, countB).CopyTo(uB.Span);
+
+            if (!LaunchGemm(pso, uA.DevicePointer, 0, uB.DevicePointer, 0, uC.DevicePointer, 0, (uint)m, (uint)n, (uint)k, transposeA, transposeB))
+                return false;
+
+            uC.ReadOnlySpan.CopyTo(new Span<TC>((void*)c.DevicePointer, countC));
+            return true;
         }
         catch
         {
@@ -916,22 +936,27 @@ internal static unsafe class MetalGemmKernel
             var bSrc = bContig ?? b;
             var cDst = cContig ?? c;
 
-            using var bufA = s_engine.AllocateSharedBuffer(aSrc.AsSpan());
-            using var bufB = s_engine.AllocateSharedBuffer(bSrc.AsSpan());
-            using var bufC = s_engine.AllocateSharedBuffer<TC>(checked((int)cDst.ElementCount));
+            var aSpan = aSrc.AsSpan();
+            var bSpan = bSrc.AsSpan();
+            var cSpan = cDst.AsSpan();
+            using var bufA = s_engine.AllocateUnifiedMemory<TA>(aSpan.Length);
+            using var bufB = s_engine.AllocateUnifiedMemory<TB>(bSpan.Length);
+            using var bufC = s_engine.AllocateUnifiedMemory<TC>(cSpan.Length);
+            aSpan.CopyTo(bufA.Span);
+            bSpan.CopyTo(bufB.Span);
 
             if (!LaunchGemm(
                 pso,
-                MetalComputeEngine.GetBufferHandle(bufA), 0,
-                MetalComputeEngine.GetBufferHandle(bufB), 0,
-                MetalComputeEngine.GetBufferHandle(bufC), 0,
+                bufA.DevicePointer, 0,
+                bufB.DevicePointer, 0,
+                bufC.DevicePointer, 0,
                 (uint)m, (uint)n, (uint)k,
                 transposeA, transposeB))
             {
                 return false;
             }
 
-            bufC.CopyToHost(cDst.AsSpan());
+            bufC.ReadOnlySpan.CopyTo(cSpan);
             if (cContig != null)
             {
                 Tensor<TC>.CopyElements(cContig, c);
@@ -974,31 +999,60 @@ internal static unsafe class MetalGemmKernel
 
         try
         {
-            using var bufQ = s_engine.AllocateSharedBuffer(q.AsSpan());
-            using var bufK = s_engine.AllocateSharedBuffer(k.AsSpan());
-            using var bufV = s_engine.AllocateSharedBuffer(v.AsSpan());
-            using var bufO = s_engine.AllocateSharedBuffer<float>(checked((int)output.ElementCount));
-            using var bufMask = mask != null ? s_engine.AllocateSharedBuffer(mask.AsSpan()) : null;
-            using var bufL = logSumExpOut != null ? s_engine.AllocateSharedBuffer<float>(checked((int)logSumExpOut.ElementCount)) : null;
+            var qSpan = q.AsSpan();
+            var kSpan = k.AsSpan();
+            var vSpan = v.AsSpan();
+            var oSpan = output.AsSpan();
+            using var bufQ = s_engine.AllocateUnifiedMemory<float>(qSpan.Length);
+            using var bufK = s_engine.AllocateUnifiedMemory<float>(kSpan.Length);
+            using var bufV = s_engine.AllocateUnifiedMemory<float>(vSpan.Length);
+            using var bufO = s_engine.AllocateUnifiedMemory<float>(oSpan.Length);
+            qSpan.CopyTo(bufQ.Span);
+            kSpan.CopyTo(bufK.Span);
+            vSpan.CopyTo(bufV.Span);
 
-            FlashAttentionKernels.ExtractMaskDims(mask, out int maskRank, out int d0, out int d1, out int d2, out int d3);
+            UnifiedMemoryBlock<float>? bufMask = null;
+            UnifiedMemoryBlock<float>? bufL = null;
+            try
+            {
+                if (mask != null)
+                {
+                    var mSpan = mask.AsSpan();
+                    bufMask = s_engine.AllocateUnifiedMemory<float>(mSpan.Length);
+                    mSpan.CopyTo(bufMask.Span);
+                }
+                if (logSumExpOut != null)
+                {
+                    bufL = s_engine.AllocateUnifiedMemory<float>(checked((int)logSumExpOut.ElementCount));
+                }
 
-            bool ok = LaunchFlashAttention(
-                MetalComputeEngine.GetBufferHandle(bufQ), 0,
-                MetalComputeEngine.GetBufferHandle(bufK), 0,
-                MetalComputeEngine.GetBufferHandle(bufV), 0,
-                bufMask != null ? MetalComputeEngine.GetBufferHandle(bufMask) : MetalComputeEngine.GetBufferHandle(s_dummyBuffer), 0,
-                MetalComputeEngine.GetBufferHandle(bufO), 0,
-                bufL != null ? MetalComputeEngine.GetBufferHandle(bufL) : MetalComputeEngine.GetBufferHandle(s_dummyBuffer), 0,
-                batch, headsQ, headsKv, seqQ, seqK, headDimK, headDimV,
-                scale, isCausal, mask != null, logSumExpOut != null,
-                maskRank, d0, d1, d2, d3);
+                FlashAttentionKernels.ExtractMaskDims(mask, out int maskRank, out int d0, out int d1, out int d2, out int d3);
 
-            if (!ok) return false;
+                bool ok = LaunchFlashAttention(
+                    bufQ.DevicePointer, 0,
+                    bufK.DevicePointer, 0,
+                    bufV.DevicePointer, 0,
+                    bufMask != null ? bufMask.DevicePointer : s_dummyBuffer.DevicePointer, 0,
+                    bufO.DevicePointer, 0,
+                    bufL != null ? bufL.DevicePointer : s_dummyBuffer.DevicePointer, 0,
+                    batch, headsQ, headsKv, seqQ, seqK, headDimK, headDimV,
+                    scale, isCausal, mask != null, logSumExpOut != null,
+                    maskRank, d0, d1, d2, d3);
 
-            bufO.CopyToHost(output.AsSpan());
-            bufL?.CopyToHost(logSumExpOut!.AsSpan());
-            return true;
+                if (!ok) return false;
+
+                bufO.ReadOnlySpan.CopyTo(oSpan);
+                if (bufL != null && logSumExpOut != null)
+                {
+                    bufL.ReadOnlySpan.CopyTo(logSumExpOut.AsSpan());
+                }
+                return true;
+            }
+            finally
+            {
+                bufMask?.Dispose();
+                bufL?.Dispose();
+            }
         }
         catch
         {
@@ -1040,24 +1094,116 @@ internal static unsafe class MetalGemmKernel
 
         try
         {
-            IntPtr hDummy = MetalComputeEngine.GetBufferHandle(s_dummyBuffer);
-            return LaunchFlashAttention(
-                MetalComputeEngine.GetBufferHandle(q.Buffer), checked((nuint)((ulong)q.ElementOffset * sizeof(float))),
-                MetalComputeEngine.GetBufferHandle(k.Buffer), checked((nuint)((ulong)k.ElementOffset * sizeof(float))),
-                MetalComputeEngine.GetBufferHandle(v.Buffer), checked((nuint)((ulong)v.ElementOffset * sizeof(float))),
-                mask != null ? MetalComputeEngine.GetBufferHandle(mask.Buffer) : hDummy,
-                mask != null ? checked((nuint)((ulong)mask.ElementOffset * sizeof(float))) : 0,
-                MetalComputeEngine.GetBufferHandle(output.Buffer), checked((nuint)((ulong)output.ElementOffset * sizeof(float))),
-                logSumExpOut != null ? MetalComputeEngine.GetBufferHandle(logSumExpOut.Buffer) : hDummy,
-                logSumExpOut != null ? checked((nuint)((ulong)logSumExpOut.ElementOffset * sizeof(float))) : 0,
-                batch, headsQ, headsKv, seqQ, seqK, headDimK, headDimV,
-                scale, isCausal, mask != null, logSumExpOut != null,
-                maskRank, d0, d1, d2, d3);
+            IntPtr hDummy = s_dummyBuffer.DevicePointer;
+            if (TryGetMetalBufferHandle(q.Buffer, out IntPtr hQ) &&
+                TryGetMetalBufferHandle(k.Buffer, out IntPtr hK) &&
+                TryGetMetalBufferHandle(v.Buffer, out IntPtr hV) &&
+                TryGetMetalBufferHandle(output.Buffer, out IntPtr hO))
+            {
+                IntPtr hMask = hDummy;
+                nuint offMask = 0;
+                bool maskOk = true;
+                if (mask != null)
+                {
+                    maskOk = TryGetMetalBufferHandle(mask.Buffer, out hMask);
+                    offMask = checked((nuint)((ulong)mask.ElementOffset * sizeof(float)));
+                }
+
+                IntPtr hL = hDummy;
+                nuint offL = 0;
+                bool lseOk = true;
+                if (logSumExpOut != null)
+                {
+                    lseOk = TryGetMetalBufferHandle(logSumExpOut.Buffer, out hL);
+                    offL = checked((nuint)((ulong)logSumExpOut.ElementOffset * sizeof(float)));
+                }
+
+                if (maskOk && lseOk)
+                {
+                    return LaunchFlashAttention(
+                        hQ, checked((nuint)((ulong)q.ElementOffset * sizeof(float))),
+                        hK, checked((nuint)((ulong)k.ElementOffset * sizeof(float))),
+                        hV, checked((nuint)((ulong)v.ElementOffset * sizeof(float))),
+                        hMask, offMask,
+                        hO, checked((nuint)((ulong)output.ElementOffset * sizeof(float))),
+                        hL, offL,
+                        batch, headsQ, headsKv, seqQ, seqK, headDimK, headDimV,
+                        scale, isCausal, mask != null, logSumExpOut != null,
+                        maskRank, d0, d1, d2, d3);
+                }
+            }
+
+            // Compatibility path when built against published Glacier.Gpu 2.0.0 (prior to GetBufferHandle).
+            if (q.DevicePointer == IntPtr.Zero || k.DevicePointer == IntPtr.Zero || v.DevicePointer == IntPtr.Zero || output.DevicePointer == IntPtr.Zero)
+                return false;
+
+            int nQ = checked((int)q.ElementCount);
+            int nK = checked((int)k.ElementCount);
+            int nV = checked((int)v.ElementCount);
+            int nO = checked((int)output.ElementCount);
+            using var uQ = s_engine.AllocateUnifiedMemory<float>(nQ);
+            using var uK = s_engine.AllocateUnifiedMemory<float>(nK);
+            using var uV = s_engine.AllocateUnifiedMemory<float>(nV);
+            using var uO = s_engine.AllocateUnifiedMemory<float>(nO);
+            new ReadOnlySpan<float>((void*)q.DevicePointer, nQ).CopyTo(uQ.Span);
+            new ReadOnlySpan<float>((void*)k.DevicePointer, nK).CopyTo(uK.Span);
+            new ReadOnlySpan<float>((void*)v.DevicePointer, nV).CopyTo(uV.Span);
+
+            UnifiedMemoryBlock<float>? uM = null;
+            UnifiedMemoryBlock<float>? uL = null;
+            try
+            {
+                if (mask != null)
+                {
+                    int nM = checked((int)mask.ElementCount);
+                    uM = s_engine.AllocateUnifiedMemory<float>(nM);
+                    new ReadOnlySpan<float>((void*)mask.DevicePointer, nM).CopyTo(uM.Span);
+                }
+                if (logSumExpOut != null)
+                {
+                    uL = s_engine.AllocateUnifiedMemory<float>(checked((int)logSumExpOut.ElementCount));
+                }
+
+                bool ok = LaunchFlashAttention(
+                    uQ.DevicePointer, 0,
+                    uK.DevicePointer, 0,
+                    uV.DevicePointer, 0,
+                    uM != null ? uM.DevicePointer : hDummy, 0,
+                    uO.DevicePointer, 0,
+                    uL != null ? uL.DevicePointer : hDummy, 0,
+                    batch, headsQ, headsKv, seqQ, seqK, headDimK, headDimV,
+                    scale, isCausal, mask != null, logSumExpOut != null,
+                    maskRank, d0, d1, d2, d3);
+                if (!ok) return false;
+
+                uO.ReadOnlySpan.CopyTo(new Span<float>((void*)output.DevicePointer, nO));
+                if (uL != null && logSumExpOut != null)
+                {
+                    uL.ReadOnlySpan.CopyTo(new Span<float>((void*)logSumExpOut.DevicePointer, checked((int)logSumExpOut.ElementCount)));
+                }
+                return true;
+            }
+            finally
+            {
+                uM?.Dispose();
+                uL?.Dispose();
+            }
         }
         catch
         {
             return false;
         }
+    }
+
+    private static bool TryGetMetalBufferHandle<T>(GpuBuffer<T> buffer, out IntPtr mtlBuffer) where T : unmanaged
+    {
+#if USE_LOCAL_GLACIER_GPU
+        mtlBuffer = MetalComputeEngine.GetBufferHandle(buffer);
+        return mtlBuffer != IntPtr.Zero;
+#else
+        mtlBuffer = IntPtr.Zero;
+        return false;
+#endif
     }
 
     private static MetalComputePipeline? ResolveGemmPipeline<TA, TB, TC>()
