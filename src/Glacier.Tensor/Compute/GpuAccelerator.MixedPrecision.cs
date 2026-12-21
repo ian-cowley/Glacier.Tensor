@@ -209,7 +209,7 @@ public static unsafe partial class GpuAccelerator
         where TIn : unmanaged
         where TOut : unmanaged
     {
-        if (target == GpuTarget.Direct3D12 && !D3D12GemmKernel.IsSupported) return false;
+        if (target == GpuTarget.Direct3D12 && !HasD3D12) return false;
         if (target == GpuTarget.Vulkan && !VulkanGemmKernel.IsSupported) return false;
         if (target == GpuTarget.Amd && !HasAmdGpu) return false;
 

@@ -159,9 +159,9 @@ public sealed unsafe class DeviceResidentTensor<T> : IDisposable where T : unman
         {
             buffer = GpuBuffer<T>.AllocateCuda(elemCount);
         }
-        else if (OperatingSystem.IsWindows() && D3D12GemmKernel.IsSupported && D3D12GemmKernel.Device != null)
+        else if (OperatingSystem.IsWindows() && TryAllocateD3D12DefaultWindows(elemCount, out buffer))
         {
-            buffer = GpuBuffer<T>.AllocateD3D12(D3D12GemmKernel.Device, elemCount, ResourceFlags.AllowUnorderedAccess);
+            // Allocated on Windows D3D12 default heap.
         }
         else if (HipDriver.IsAvailable() && GpuAccelerator.TryGetHipEngine() is { } hipEngine)
         {
@@ -316,6 +316,48 @@ public sealed unsafe class DeviceResidentTensor<T> : IDisposable where T : unman
         return new DeviceResidentTensor<T>(buffer, sh, strides, 0);
     }
 
+    [SupportedOSPlatform("windows")]
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static bool TryAllocateD3D12DefaultWindows(int elemCount, out GpuBuffer<T> buffer)
+    {
+        if (D3D12GemmKernel.IsSupported && D3D12GemmKernel.Device != null)
+        {
+            buffer = GpuBuffer<T>.AllocateD3D12(D3D12GemmKernel.Device, elemCount, ResourceFlags.AllowUnorderedAccess);
+            return true;
+        }
+        buffer = null!;
+        return false;
+    }
+
+    [SupportedOSPlatform("windows")]
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static GpuBuffer<T> AllocateLikeD3D12Windows(object? underlyingResource, int elemCount)
+    {
+        if (underlyingResource is ID3D12Resource d3dRes && D3D12GemmKernel.ResolveDeviceForResource(d3dRes) is { } resDev)
+        {
+            return GpuBuffer<T>.AllocateD3D12(resDev, elemCount, ResourceFlags.AllowUnorderedAccess);
+        }
+        if (D3D12GemmKernel.Device != null)
+        {
+            return GpuBuffer<T>.AllocateD3D12(D3D12GemmKernel.Device, elemCount, ResourceFlags.AllowUnorderedAccess);
+        }
+        throw new NotSupportedException("Cannot allocate matching resident tensor for backend 'D3D12' (no active D3D12 device).");
+    }
+
+    [SupportedOSPlatform("windows")]
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static bool ExecuteD3D12ResidentWindows(
+        DeviceResidentTensor<float> a,
+        DeviceResidentTensor<float> b,
+        DeviceResidentTensor<float> destination)
+    {
+        return D3D12GemmKernel.IsSupported &&
+               a.GpuVirtualAddress != 0 &&
+               b.GpuVirtualAddress != 0 &&
+               destination.GpuVirtualAddress != 0 &&
+               D3D12GemmKernel.ExecuteResident(a, b, destination);
+    }
+
     internal static DeviceResidentTensor<T> AllocateLike<TOther>(GpuBuffer<TOther> template, params ReadOnlySpan<int> shape)
         where TOther : unmanaged
     {
@@ -336,11 +378,8 @@ public sealed unsafe class DeviceResidentTensor<T> : IDisposable where T : unman
                 => GpuBuffer<T>.AllocateVulkan(vkBuf.Context, elemCount),
             GpuBackendKind.Vulkan when GpuAccelerator.TryGetVulkanEngine() is { } vkEngine
                 => GpuBuffer<T>.AllocateVulkan(vkEngine, elemCount),
-            GpuBackendKind.D3D12 when OperatingSystem.IsWindows() && template.UnderlyingResource is ID3D12Resource d3dRes &&
-                D3D12GemmKernel.ResolveDeviceForResource(d3dRes) is { } resDev
-                => GpuBuffer<T>.AllocateD3D12(resDev, elemCount, ResourceFlags.AllowUnorderedAccess),
-            GpuBackendKind.D3D12 when OperatingSystem.IsWindows() && D3D12GemmKernel.Device != null
-                => GpuBuffer<T>.AllocateD3D12(D3D12GemmKernel.Device, elemCount, ResourceFlags.AllowUnorderedAccess),
+            GpuBackendKind.D3D12 when OperatingSystem.IsWindows()
+                => AllocateLikeD3D12Windows(template.UnderlyingResource, elemCount),
             _ => throw new NotSupportedException($"Cannot allocate matching resident tensor for backend '{template.BackendKind}'.")
         };
 
@@ -704,9 +743,7 @@ public sealed unsafe class DeviceResidentTensor<T> : IDisposable where T : unman
                     break;
 
                 case GpuBackendKind.D3D12:
-                    if (OperatingSystem.IsWindows() && D3D12GemmKernel.IsSupported &&
-                        a.GpuVirtualAddress != 0 && b.GpuVirtualAddress != 0 && destination.GpuVirtualAddress != 0 &&
-                        D3D12GemmKernel.ExecuteResident(a, b, destination))
+                    if (OperatingSystem.IsWindows() && ExecuteD3D12ResidentWindows(a, b, destination))
                     {
                         return destination;
                     }
