@@ -1,5 +1,16 @@
 # Changelog
 
+## v2.1.0 (2026-12-21)
+
+- **Apple Silicon Metal 4 Backend:** Added `MetalGemmKernel.cs` and Metal 4 dispatch paths across `GpuTarget`, `GpuAccelerator` (`GpuAccelerator.MixedPrecision.cs`), `FlashAttentionKernels`, and `DeviceResidentTensor` (`Attention`, `MixedPrecision`), plus `UnifiedMemoryBlock` compatibility with `Glacier.Gpu 2.0.0` and `MetalTensorTests.cs`.
+- **`osx-arm64` Native AOT Isolation:** Moved D3D12 entry points in `GpuAccelerator.cs`, `GpuAccelerator.MixedPrecision.cs`, and `DeviceResidentTensor.cs` behind Windows `NoInlining` guards so macOS Native AOT builds stay clean.
+- **Included Since `v2.0.0` (`v2.0.2`):** Replaced per-lane scalar extraction in `QuantizeFp32ToInt8Saturating*` and `QuantizeFp32ToUInt8Saturating*` (`Net10SimdKernels.cs`) with in-register SIMD packing across `Vector512`, `Vector256`, and `Avx10v2`.
+- **NuGet Dependency Bumps:** `Glacier.Gpu` `2.0.0 -> 2.1.0`, `Glacier.Polaris` `1.2.9 -> 1.2.11`.
+- **Verified Apple M6 Benchmarks** (`MTLGPUFamilyApple11`, `macOS 27.3.0`, `.NET 10.0.16`, Release, `DOTNET_GCHeapHardLimit=0x200000000`):
+  - `gemm_fp32` (`1024x1024x1024`, `GpuAccelerator.AcceleratedMatMul`): `1,088.7 GFLOPS` (`1.089 TFLOPS`, median `1.9726 ms`).
+  - `gemm_fp16` (`2048x2048x2048`, `GpuAccelerator.AcceleratedMatMul<Half>`): `1.963 TFLOPS` (median `8.7508 ms`).
+  - `flash_attention_f32` (`B=1,H=8,S=512,D=64`, non-causal `FlashAttentionKernels.Forward`): `97.09 GFLOPS` (median `5.5295 ms`).
+
 ## v2.0.0
 
 - **Unified Multi-Backend `DeviceResidentTensor<T>` (`Glacier.Gpu v2.0.0`):** Upgraded `Glacier.Gpu` dependency to `2.0.0` (`GpuBuffer<T>`, `DeviceSync`, `PinnedHostBuffer<T>`, `GpuBufferPool<T>`). `DeviceResidentTensor<T>` now supports allocation, contiguous/strided slice download, same-backend/cross-backend `CopyTo`, and `MatMul` uniformly across NVIDIA CUDA, AMD ROCm/HIP (`AmdRdnaEngine` + `AllocateHip`), Vulkan 1.3 (`VulkanEngine` + `AllocateVulkan`), and Direct3D 12 (`D3D12ComputeEngine` with external `ID3D12Device` pipeline resolution in `D3D12GemmKernel`), plus polymorphic `Allocate(IGpuEngine, ...)` and `BackendKind`.
