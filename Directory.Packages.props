@@ -12,7 +12,7 @@
     <PackageVersion Include="BenchmarkDotNet" Version="0.15.8" />
     <PackageVersion Include="Glacier.Compute" Version="1.3.0" />
     <PackageVersion Include="Glacier.Gpu" Version="2.0.0" />
-    <PackageVersion Include="Glacier.Polaris" Version="1.2.9" />
+    <PackageVersion Include="Glacier.Polaris" Version="1.2.11" />
     <PackageVersion Include="Microsoft.NET.Test.Sdk" Version="18.13.0" />
     <PackageVersion Include="Vortice.D3DCompiler" Version="3.9.0" />
     <PackageVersion Include="Vortice.Direct3D12" Version="3.9.0" />
