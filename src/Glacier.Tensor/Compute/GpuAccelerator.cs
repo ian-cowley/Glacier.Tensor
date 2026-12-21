@@ -68,8 +68,17 @@ public static unsafe partial class GpuAccelerator
         HipDriver.IsAvailable() ||
         (OperatingSystem.IsWindows() && DirectMlDriver.HasAmdGpu) ||
         s_hasVulkanAmd.Value;
-    public static bool HasD3D12 => D3D12GemmKernel.IsSupported;
-    public static bool HasDirect3D12 => D3D12GemmKernel.IsSupported;
+    public static bool HasD3D12 => OperatingSystem.IsWindows() && IsD3D12SupportedWindows();
+    public static bool HasDirect3D12 => OperatingSystem.IsWindows() && IsD3D12SupportedWindows();
+
+    [System.Runtime.Versioning.SupportedOSPlatform("windows")]
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static bool IsD3D12SupportedWindows() => D3D12GemmKernel.IsSupported;
+
+    [System.Runtime.Versioning.SupportedOSPlatform("windows")]
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static bool IsD3D12AmdSupportedWindows(bool requireAmdVendorId = false)
+        => D3D12GemmKernel.IsAmdSupported && (!requireAmdVendorId || D3D12GemmKernel.AmdVendorId == 0x1002u);
     public static bool HasVulkan => VulkanGemmKernel.IsSupported;
     public static bool HasHip => HipGemmKernel.IsSupported;
     public static IGpuEngine? Engine => s_gpuEngine.Value;
@@ -428,7 +437,7 @@ public static unsafe partial class GpuAccelerator
         }
 
         // Direct3D 12 GPU offload (AMD Radeon APU / discrete GPU on Windows)
-        if (OperatingSystem.IsWindows() && D3D12GemmKernel.IsSupported && ExecuteD3D12GemmTransposed(a, b, c, transposeA, transposeB))
+        if (OperatingSystem.IsWindows() && IsD3D12SupportedWindows() && ExecuteD3D12GemmTransposed(a, b, c, transposeA, transposeB))
         {
             return;
         }
@@ -921,6 +930,15 @@ public static unsafe partial class GpuAccelerator
 
     private static bool ExecuteD3D12GemmTransposed(Tensor<float> a, Tensor<float> b, Tensor<float> c, bool transposeA, bool transposeB)
     {
+        if (!OperatingSystem.IsWindows())
+            return false;
+        return ExecuteD3D12GemmTransposedWindows(a, b, c, transposeA, transposeB);
+    }
+
+    [System.Runtime.Versioning.SupportedOSPlatform("windows")]
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static bool ExecuteD3D12GemmTransposedWindows(Tensor<float> a, Tensor<float> b, Tensor<float> c, bool transposeA, bool transposeB)
+    {
         if (!transposeA && !transposeB && a.IsContiguous && b.IsContiguous && c.IsContiguous &&
             a.ElementOffset == 0 && b.ElementOffset == 0 && c.ElementOffset == 0)
         {
@@ -976,6 +994,15 @@ public static unsafe partial class GpuAccelerator
     }
 
     private static bool ExecuteD3D12AmdGemmTransposed(Tensor<float> a, Tensor<float> b, Tensor<float> c, bool transposeA, bool transposeB)
+    {
+        if (!OperatingSystem.IsWindows())
+            return false;
+        return ExecuteD3D12AmdGemmTransposedWindows(a, b, c, transposeA, transposeB);
+    }
+
+    [System.Runtime.Versioning.SupportedOSPlatform("windows")]
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static bool ExecuteD3D12AmdGemmTransposedWindows(Tensor<float> a, Tensor<float> b, Tensor<float> c, bool transposeA, bool transposeB)
     {
         if (!transposeA && !transposeB && a.IsContiguous && b.IsContiguous && c.IsContiguous &&
             a.ElementOffset == 0 && b.ElementOffset == 0 && c.ElementOffset == 0)
@@ -1038,7 +1065,7 @@ public static unsafe partial class GpuAccelerator
             return false;
         }
 
-        if (OperatingSystem.IsWindows() && D3D12GemmKernel.IsAmdSupported)
+        if (OperatingSystem.IsWindows() && IsD3D12AmdSupportedWindows())
         {
             if (ExecuteD3D12AmdGemmTransposed(a, b, c, transposeA, transposeB)) return true;
         }
@@ -1130,7 +1157,7 @@ public static unsafe partial class GpuAccelerator
 
         bool hasNv = EnsureNvidiaInitialized();
         bool hasDistinctAmd =
-            (OperatingSystem.IsWindows() && D3D12GemmKernel.IsAmdSupported && D3D12GemmKernel.AmdVendorId == 0x1002u) ||
+            (OperatingSystem.IsWindows() && IsD3D12AmdSupportedWindows(requireAmdVendorId: true)) ||
             (VulkanGemmKernel.IsAmdSupported && VulkanGemmKernel.AmdVendorId == 0x1002u);
 
         if (!hasNv || !hasDistinctAmd)
