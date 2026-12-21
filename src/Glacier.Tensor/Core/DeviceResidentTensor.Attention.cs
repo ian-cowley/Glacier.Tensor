@@ -111,6 +111,15 @@ public static class DeviceResidentTensorAttentionExtensions
 
             if (headDimK <= 256 && headDimV <= 256 && seqK > 0 && headDimK > 0)
             {
+                if (query.BackendKind == GpuBackendKind.Metal &&
+                    MetalGemmKernel.ExecuteFlashAttentionResident(
+                        query, key, value, attnMask, destination, logSumExpOut: null,
+                        batch, headsQ, headsKv, seqQ, seqK, headDimK, headDimV,
+                        scaleVal, isCausal))
+                {
+                    return destination;
+                }
+
                 if (query.BackendKind == GpuBackendKind.Cuda &&
                     CudaTensorV2Module.ExecuteFlashAttention(
                         query.DevicePointer, key.DevicePointer, value.DevicePointer,

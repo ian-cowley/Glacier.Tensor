@@ -144,6 +144,9 @@ public static unsafe partial class GpuAccelerator
                 {
                     return;
                 }
+                if (MetalGemmKernel.IsSupported && MetalGemmKernel.Execute(a, b, c, transposeA, transposeB))
+                    return;
+
                 if (EnsureNvidiaInitialized() && CudaTensorV2Module.ExecuteHostGemm(a, b, c, transposeA, transposeB, preferTensorCore: true))
                     return;
                 DispatchCpuMixedMatMul(a, b, c, transposeA, transposeB);
@@ -153,6 +156,12 @@ public static unsafe partial class GpuAccelerator
                 if (HipGemmKernel.IsSupported && HipGemmKernel.Execute(a, b, c, transposeA, transposeB))
                     return;
                 if (ExecuteFp32StagedMixedMatMul(a, b, c, transposeA, transposeB, GpuTarget.Amd))
+                    return;
+                DispatchCpuMixedMatMul(a, b, c, transposeA, transposeB);
+                return;
+
+            case GpuTarget.Metal:
+                if (MetalGemmKernel.IsSupported && MetalGemmKernel.Execute(a, b, c, transposeA, transposeB))
                     return;
                 DispatchCpuMixedMatMul(a, b, c, transposeA, transposeB);
                 return;
@@ -172,6 +181,9 @@ public static unsafe partial class GpuAccelerator
                     DispatchCpuMixedMatMul(a, b, c, transposeA, transposeB);
                     return;
                 }
+
+                if (MetalGemmKernel.IsSupported && MetalGemmKernel.Execute(a, b, c, transposeA, transposeB))
+                    return;
 
                 if (EnsureNvidiaInitialized() && CudaTensorV2Module.ExecuteHostGemm(a, b, c, transposeA, transposeB, preferTensorCore: true))
                     return;

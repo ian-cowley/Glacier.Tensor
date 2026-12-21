@@ -513,6 +513,15 @@ public unsafe class V2UpgradeTests
             }
         }
 
+        if (MetalDriver.IsAvailable() && GpuEngineFactory.TryCreateMetalEngine() is { } metalEngine)
+        {
+            using (metalEngine)
+            {
+                VerifyResidentBackend(metalEngine, GpuBackendKind.Metal, verifyCrossCopyFromCuda: GpuEngineFactory.HasNvidiaGpu);
+                backendsTested.Add(GpuBackendKind.Metal);
+            }
+        }
+
         if (OperatingSystem.IsWindows() && D3D12GemmKernel.IsSupported && GpuEngineFactory.TryCreateD3D12Engine() is { } d3dEngine)
         {
             using (d3dEngine)

@@ -693,6 +693,12 @@ public unsafe class M31HardeningTests
             using var ws = new AutogradScratchWorkspace(4, 16, 32, 2, 2, 8);
             Assert.True(ws.FfnScratchA != null);
 
+            if (OperatingSystem.IsMacOS())
+            {
+                // macOS Mach VM allows lazy multi-TB posix_memalign reservations that fault/kill inside NativeMemory.Clear.
+                return;
+            }
+
             // Trigger an allocation failure (4 TB request -> OutOfMemoryException)
             Assert.ThrowsAny<Exception>(() => ws.EnsureCapacity(1_000_000, 16, 1_000_000, 2, 2, 8));
             Assert.True(ws.FfnScratchA == null);

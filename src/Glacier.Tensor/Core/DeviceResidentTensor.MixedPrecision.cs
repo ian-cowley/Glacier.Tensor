@@ -29,7 +29,8 @@ public static class DeviceResidentTensorHalfExtensions
             destination,
             stream,
             cudaExec: CudaTensorV2Module.ExecuteResidentHalf,
-            hipExec: HipGemmKernel.ExecuteResidentHalf);
+            hipExec: HipGemmKernel.ExecuteResidentHalf,
+            metalExec: MetalGemmKernel.ExecuteResidentHalf);
     }
 
     /// <summary>
@@ -47,7 +48,8 @@ public static class DeviceResidentTensorHalfExtensions
             destination,
             stream,
             cudaExec: CudaTensorV2Module.ExecuteResidentHalfToFloat,
-            hipExec: HipGemmKernel.ExecuteResidentHalfToFloat);
+            hipExec: HipGemmKernel.ExecuteResidentHalfToFloat,
+            metalExec: MetalGemmKernel.ExecuteResidentHalfToFloat);
     }
 
     internal static DeviceResidentTensor<TOut> ExecuteMixedResidentMatMul<TIn, TOut>(
@@ -56,7 +58,8 @@ public static class DeviceResidentTensorHalfExtensions
         DeviceResidentTensor<TOut>? destination,
         IntPtr stream,
         Func<DeviceResidentTensor<TIn>, DeviceResidentTensor<TIn>, DeviceResidentTensor<TOut>, IntPtr, bool> cudaExec,
-        Func<DeviceResidentTensor<TIn>, DeviceResidentTensor<TIn>, DeviceResidentTensor<TOut>, IntPtr, bool> hipExec)
+        Func<DeviceResidentTensor<TIn>, DeviceResidentTensor<TIn>, DeviceResidentTensor<TOut>, IntPtr, bool> hipExec,
+        Func<DeviceResidentTensor<TIn>, DeviceResidentTensor<TIn>, DeviceResidentTensor<TOut>, IntPtr, bool>? metalExec = null)
         where TIn : unmanaged
         where TOut : unmanaged
     {
@@ -99,6 +102,11 @@ public static class DeviceResidentTensorHalfExtensions
         {
             switch (a.BackendKind)
             {
+                case GpuBackendKind.Metal:
+                    if (metalExec != null && metalExec(a, other, destination, stream))
+                        return destination;
+                    break;
+
                 case GpuBackendKind.Cuda:
                     if (cudaExec(a, other, destination, stream))
                         return destination;
@@ -182,7 +190,8 @@ public static class DeviceResidentTensorBFloat16Extensions
             destination,
             stream,
             cudaExec: CudaTensorV2Module.ExecuteResidentBFloat16,
-            hipExec: HipGemmKernel.ExecuteResidentBFloat16);
+            hipExec: HipGemmKernel.ExecuteResidentBFloat16,
+            metalExec: MetalGemmKernel.ExecuteResidentBFloat16);
     }
 
     /// <summary>
@@ -200,6 +209,7 @@ public static class DeviceResidentTensorBFloat16Extensions
             destination,
             stream,
             cudaExec: CudaTensorV2Module.ExecuteResidentBFloat16ToFloat,
-            hipExec: HipGemmKernel.ExecuteResidentBFloat16ToFloat);
+            hipExec: HipGemmKernel.ExecuteResidentBFloat16ToFloat,
+            metalExec: MetalGemmKernel.ExecuteResidentBFloat16ToFloat);
     }
 }

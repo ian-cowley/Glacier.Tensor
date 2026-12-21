@@ -151,7 +151,11 @@ public sealed unsafe class DeviceResidentTensor<T> : IDisposable where T : unman
         int elemCount = checked((int)sh.ElementCount);
 
         GpuBuffer<T> buffer;
-        if (GpuAccelerator.BindNvidiaContext())
+        if (MetalDriver.IsAvailable() && GpuAccelerator.TryGetMetalEngine() is { } metalEngine)
+        {
+            buffer = GpuBuffer<T>.AllocateMetal(metalEngine, elemCount);
+        }
+        else if (GpuAccelerator.BindNvidiaContext())
         {
             buffer = GpuBuffer<T>.AllocateCuda(elemCount);
         }
@@ -169,7 +173,7 @@ public sealed unsafe class DeviceResidentTensor<T> : IDisposable where T : unman
         }
         else
         {
-            throw new PlatformNotSupportedException("No supported GPU device runtime (CUDA, Direct3D 12, AMD HIP, or Vulkan) available for resident tensor allocation.");
+            throw new PlatformNotSupportedException("No supported GPU device runtime (Metal, CUDA, Direct3D 12, AMD HIP, or Vulkan) available for resident tensor allocation.");
         }
 
         return new DeviceResidentTensor<T>(buffer, sh, strides, 0);
@@ -185,6 +189,32 @@ public sealed unsafe class DeviceResidentTensor<T> : IDisposable where T : unman
         var sh = new Shape8(shape);
         var strides = Strides8.ComputeContiguous(sh);
         var buffer = GpuBuffer<T>.Allocate(engine, checked((int)sh.ElementCount));
+        return new DeviceResidentTensor<T>(buffer, sh, strides, 0);
+    }
+
+    /// <summary>
+    /// Allocates an uninitialized zero-copy <c>MTLStorageModeShared</c> device-resident tensor on Apple Silicon Metal.
+    /// </summary>
+    public static DeviceResidentTensor<T> AllocateMetal(params ReadOnlySpan<int> shape)
+    {
+        if (!MetalDriver.IsAvailable())
+            throw new PlatformNotSupportedException("Apple Metal runtime is unavailable.");
+
+        if (GpuAccelerator.TryGetMetalEngine() is not { } metalEngine)
+            throw new PlatformNotSupportedException("Apple Metal compute engine could not be initialized.");
+
+        return AllocateMetal(metalEngine, shape);
+    }
+
+    /// <summary>
+    /// Allocates an uninitialized zero-copy <c>MTLStorageModeShared</c> device-resident tensor on an initialized <see cref="MetalComputeEngine"/>.
+    /// </summary>
+    public static DeviceResidentTensor<T> AllocateMetal(MetalComputeEngine engine, params ReadOnlySpan<int> shape)
+    {
+        ArgumentNullException.ThrowIfNull(engine);
+        var sh = new Shape8(shape);
+        var strides = Strides8.ComputeContiguous(sh);
+        var buffer = GpuBuffer<T>.AllocateMetal(engine, checked((int)sh.ElementCount));
         return new DeviceResidentTensor<T>(buffer, sh, strides, 0);
     }
 
@@ -296,6 +326,8 @@ public sealed unsafe class DeviceResidentTensor<T> : IDisposable where T : unman
 
         GpuBuffer<T> buffer = template.BackendKind switch
         {
+            GpuBackendKind.Metal when GpuAccelerator.TryGetMetalEngine() is { } metalEngine
+                => GpuBuffer<T>.AllocateMetal(metalEngine, elemCount),
             GpuBackendKind.Cuda => GpuBuffer<T>.AllocateCuda(elemCount),
             GpuBackendKind.Hip => GpuAccelerator.TryGetHipEngine() is { } hipEngine && hipEngine.DeviceOrdinal == template.DeviceOrdinal
                 ? GpuBuffer<T>.AllocateHip(hipEngine, elemCount)
@@ -642,6 +674,13 @@ public sealed unsafe class DeviceResidentTensor<T> : IDisposable where T : unman
         {
             switch (a.BackendKind)
             {
+                case GpuBackendKind.Metal:
+                    if (MetalGemmKernel.ExecuteResident(a, b, destination, stream))
+                    {
+                        return destination;
+                    }
+                    break;
+
                 case GpuBackendKind.Cuda:
                     if (a.DevicePointer != IntPtr.Zero && b.DevicePointer != IntPtr.Zero && destination.DevicePointer != IntPtr.Zero &&
                         GpuAccelerator.ExecuteNvidiaGemm(a, b, destination, stream))
