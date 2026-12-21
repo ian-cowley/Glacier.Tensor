@@ -49,7 +49,7 @@ public static unsafe partial class GpuAccelerator
     {
         try
         {
-            if (GpuEngineFactory.HasNvidiaGpu || GpuEngineFactory.HasAmdGpu)
+            if (GpuEngineFactory.HasMetal || GpuEngineFactory.HasNvidiaGpu || GpuEngineFactory.HasAmdGpu)
             {
                 return GpuEngineFactory.CreateOptimalEngine();
             }
@@ -61,7 +61,8 @@ public static unsafe partial class GpuAccelerator
         return null;
     });
 
-    public static bool IsGpuAvailable => HasNvidiaGpu || HasAmdGpu || HasDirect3D12 || HasVulkan;
+    public static bool IsGpuAvailable => HasMetal || HasNvidiaGpu || HasAmdGpu || HasDirect3D12 || HasVulkan;
+    public static bool HasMetal => MetalGemmKernel.IsSupported;
     public static bool HasNvidiaGpu => CuDriver.IsAvailable();
     public static bool HasAmdGpu =>
         HipDriver.IsAvailable() ||
@@ -86,6 +87,14 @@ public static unsafe partial class GpuAccelerator
         }
 
         return HipGemmKernel.Engine;
+    }
+
+    internal static MetalComputeEngine? TryGetMetalEngine()
+    {
+        if (s_gpuEngine.IsValueCreated && s_gpuEngine.Value is MetalComputeEngine metalEng && metalEng.IsInitialized)
+            return metalEng;
+
+        return MetalGemmKernel.Engine;
     }
 
     internal static VulkanEngine? TryGetVulkanEngine()
@@ -318,6 +327,13 @@ public static unsafe partial class GpuAccelerator
                 }
                 return;
 
+            case GpuTarget.Metal:
+                if (!MetalGemmKernel.Execute(a, b, c, transposeA, transposeB))
+                {
+                    GemmKernels.MatMul(a, b, c, transposeA, transposeB);
+                }
+                return;
+
             case GpuTarget.DualGpu:
                 if (!transposeA && !transposeB && ExecuteDualGpuGemm(a, b, c))
                 {
@@ -397,6 +413,12 @@ public static unsafe partial class GpuAccelerator
         if (totalMemoryBytes > 7L * 1024 * 1024 * 1024)
         {
             if (ExecuteAmdGemmTransposed(a, b, c, transposeA, transposeB)) return;
+        }
+
+        // Bare-metal Apple Silicon Metal 3/4 unified memory offload
+        if (MetalGemmKernel.IsSupported && MetalGemmKernel.Execute(a, b, c, transposeA, transposeB))
+        {
+            return;
         }
 
         // Standard high-throughput GPU offload: NVIDIA RTX 4060 dGPU

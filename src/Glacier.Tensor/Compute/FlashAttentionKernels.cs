@@ -79,7 +79,11 @@ public static unsafe class FlashAttentionKernels
             bool tryGpu = target != GpuTarget.Auto || work >= 2_000_000L;
             if (tryGpu && headDimK <= MaxGpuHeadDim && headDimV <= MaxGpuHeadDim)
             {
-                if (target is GpuTarget.Nvidia or GpuTarget.NvidiaTensorCore or GpuTarget.Auto)
+                if (target is GpuTarget.Metal or GpuTarget.Auto)
+                {
+                    executedGpu = MetalGemmKernel.ExecuteFlashAttentionHost(qSrc, kSrc, vSrc, mSrc, oDst, lDst, batch, headsQ, headsKv, seqQ, seqK, headDimK, headDimV, scaleVal, isCausal);
+                }
+                if (!executedGpu && target is GpuTarget.Nvidia or GpuTarget.NvidiaTensorCore or GpuTarget.Auto)
                 {
                     executedGpu = TryForwardCudaHost(qSrc, kSrc, vSrc, mSrc, oDst, lDst, batch, headsQ, headsKv, seqQ, seqK, headDimK, headDimV, scaleVal, isCausal);
                 }

@@ -16,7 +16,7 @@ public class GpuAcceleratorTests
         bool hasAmd = GpuAccelerator.HasAmdGpu;
         bool isGpuAvail = GpuAccelerator.IsGpuAvailable;
 
-        Assert.Equal(hasNvidia || hasAmd || GpuAccelerator.HasDirect3D12 || GpuAccelerator.HasVulkan, isGpuAvail);
+        Assert.Equal(GpuAccelerator.HasMetal || hasNvidia || hasAmd || GpuAccelerator.HasDirect3D12 || GpuAccelerator.HasVulkan, isGpuAvail);
     }
 
     [Theory]

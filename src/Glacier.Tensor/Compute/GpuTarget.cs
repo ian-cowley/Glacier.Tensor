@@ -49,5 +49,10 @@ public enum GpuTarget
     /// High-performance DirectX 12 Compute execution via Direct3D 12 and HLSL tiled shaders.
     /// Native acceleration across AMD Radeon (RDNA 3.5 APU / dGPU), NVIDIA, and Intel on Windows.
     /// </summary>
-    Direct3D12 = 7
+    Direct3D12 = 7,
+
+    /// <summary>
+    /// Bare-metal Apple Silicon Metal 3/4 compute execution leveraging zero-copy unified memory.
+    /// </summary>
+    Metal = 8
 }
