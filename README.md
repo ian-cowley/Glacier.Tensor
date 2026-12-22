@@ -11,7 +11,7 @@
 
 `Glacier.Tensor` is a pure C# N-dimensional strided tensor, reverse-mode autograd, and deep-learning engine for `.NET 10+` (`v2.1.0`, powered by `Glacier.Gpu v2.1.0`).
 
-It stores data in 64-byte-aligned unmanaged `NativeMemoryBlock<T>` slabs with atomic reference counting, pairs a `[ThreadStatic]` `AutogradTape` (supporting `CheckpointScope` gradient checkpointing and `Reset()` slab reuse) with vision and sequence layers (`Conv2D`, `BatchNorm2D`, `MultiHeadAttention`, `LSTM`, `GRU`), runs fused FlashAttention-style tiled attention and native `Half`/`BFloat16` GPU GEMM, exports `.safetensors` and ONNX IR v8 protobuf graphs under Native AOT (`IsAotCompatible` + trim/AOT analyzers), and dispatches unified `DeviceResidentTensor<T>` compute across CPU SIMD (`AVX-512`/`AVX2`/`AdvSimd.Arm64`), NVIDIA CUDA (`cuBLAS`, Tensor Core `sm_75`/`sm_80` PTX, Ozaki-II INT8-CRT FP64), AMD ROCm/HIP (`AmdRdnaEngine` COv5 `.hsaco`), Apple Silicon Metal 4 (`MTLGPUFamilyApple11` `simdgroup_matrix` UMA), Direct3D 12, and Vulkan 1.3.
+It stores data in 64-byte-aligned (`16 KiB` page-aligned on macOS/iOS for zero-copy Metal UMA binding) unmanaged `NativeMemoryBlock<T>` slabs with atomic reference counting, pairs a `[ThreadStatic]` `AutogradTape` (supporting `CheckpointScope` gradient checkpointing and `Reset()` slab reuse) with vision and sequence layers (`Conv2D`, `BatchNorm2D`, `MultiHeadAttention`, `LSTM`, `GRU`), runs fused FlashAttention-style tiled attention and native `Half`/`BFloat16` GPU GEMM, exports `.safetensors` and ONNX IR v8 protobuf graphs under Native AOT (`IsAotCompatible` + trim/AOT analyzers), and dispatches unified `DeviceResidentTensor<T>` compute across CPU SIMD (`AVX-512`/`AVX2`/`AdvSimd.Arm64`), NVIDIA CUDA (`cuBLAS`, Tensor Core `sm_75`/`sm_80` PTX, Ozaki-II INT8-CRT FP64), AMD ROCm/HIP (7-arch COv5 `.hsaco` RDNA3/3.5/4 WMMA & CDNA MFMA), Apple Silicon Metal 4 (`MTLGPUFamilyApple11` `mpp::tensor_ops::matmul2d` Neural Accelerators + `simdgroup_matrix` zero-copy UMA), Direct3D 12, and Vulkan 1.3.
 
 ![Glacier.Tensor Overview](assets/overview.jpg)
 
@@ -54,14 +54,15 @@ OnnxGraphExporter.Export(net, [1, 3, 16, 16], "vision_net.onnx");
 
 ## Highlights
 
-Measured in Release on **AMD Ryzen AI 9 HX 370 + RTX 4060 Laptop (`sm_89`) + Radeon 890M (`gfx1150`)** (Windows 11) and **Apple M6 (`Apple11` Metal 4, 12C ARM64, 32 GiB UMA)** (macOS 27.3):
+Measured in Release on **AMD Ryzen AI 9 HX 370 + RTX 4060 Laptop (`sm_89`) + Radeon 890M (`gfx1150`)** (Windows 11 & EVO-X1 Fedora 45 ROCm 7.2) and **Apple M6 (`Apple11` Metal 4, 12C ARM64, 32 GiB UMA)** (macOS 27.3):
 
 | Capability / Benchmark | Scope / Backend | Measured Result | Key Types |
 | :--- | :--- | ---: | :--- |
 | **CPU Cache-Blocked GEMM FP32** | HX 370 AVX-512 (`2048³` / `1024³`) · **M6 ARM64 NEON (`1024³`)** | **758.5** / **621.5** · **566.1 GFLOPS** | `GemmKernels`, `DoubleGemmKernels` |
-| **GPU Resident GEMM `1024³` FP32** | CUDA / Vulkan / **M6 Metal 4** / D3D12 / AMD HIP | **7.88** / **3.85** / **2.61** / **1.59** / **1.18 TFLOPS** | `DeviceResidentTensor<T>`, `GpuAccelerator` |
-| **Native FP16 / BF16 GPU GEMM** | CUDA (`1024³`) · **M6 Metal 4 FP16 (`2048³`)** · HIP (`1024³`) | **5.15 / 4.67** · **4.14** · **1.24 / 1.28 TFLOPS** | `DeviceResidentTensorHalfExtensions`, `DeviceResidentTensorBFloat16Extensions` |
-| **Fused FlashAttention** | CUDA / CPU / HIP `[2,8,512,64]` · **M6 Metal 4 `[1,8,512,64]`** | **3.11** / **3.66** / **9.00 ms** · **0.98 ms (550 GFLOPS)** | `FlashAttentionKernels`, `DeviceResidentTensorAttentionExtensions` |
+| **GPU Resident GEMM `1024³` FP32** | CUDA / Vulkan / **890M HIP** (Linux·Win) / **M6 Metal 4** / D3D12 | **7.88** / **3.85** / **3.61·2.71** / **3.55** / **1.59 TFLOPS** | `DeviceResidentTensor<T>`, `GpuAccelerator` |
+| **GPU Resident GEMM `2048³` FP32** | CUDA / Vulkan / **M6 Metal 4** / **890M HIP** (Win·Linux) / D3D12 | **9.34** / **4.99** / **4.77** / **4.04·3.54** / **3.99 TFLOPS** | `MetalGemmKernel`, `HipGemmKernel` |
+| **Native FP16 / BF16 GPU GEMM** | **M6 Metal 4** (`2048³` · `4096³` FP16) · **890M HIP WMMA** (`2048³`) · CUDA (`1024³`) | **16.87/16.77** (**19.34** `4K`) · **9.36/9.50** · **5.15/4.67 TFLOPS** | `DeviceResidentTensorHalfExtensions`, `DeviceResidentTensorBFloat16Extensions` |
+| **Fused FlashAttention** | **890M HIP** (Linux·Win) / CUDA / CPU `[2,8,512,64]` · **M6 Metal 4** `[1,8,512,64]` | **0.51·0.78** / **3.11** / **3.66 ms** · **0.90 ms (596 GFLOPS)** | `FlashAttentionKernels`, `DeviceResidentTensorAttentionExtensions` |
 | **GEMM `4096 x 4096` FP64** | RTX 4060 Ozaki-II INT8-CRT Resident | **1.98 TFLOPS** (`9.2x` vs DGEMM) | `Fp64GemmMode`, `OzakiFp64GemmKernel` |
 | **Gradient Checkpointing + Autograd** | `CheckpointScope` + `AutogradTape.Reset()` (50 steps) | **0.580 ms/step** (`100%` grad parity) | `CheckpointScope`, `AutogradScratchWorkspace` |
 | **DL Layers & Serialization** | `Conv2D` / `BatchNorm2D` / `MHA` / `LSTM` / ONNX (`onnxruntime` PASS) | `0.267 ms` MHA `.safetensors` | `AutogradTape`, `AmpContext`, `OnnxGraphExporter` |
