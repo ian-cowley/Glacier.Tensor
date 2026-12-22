@@ -468,6 +468,76 @@ public static unsafe partial class GemmKernels
                 }
             }
         }
+        else if (AdvSimd.Arm64.IsSupported)
+        {
+            for (; m + 8 <= M; m += 8)
+            {
+                int n = 0;
+                for (; n + 12 <= N; n += 12)
+                {
+                    MicroKernelGemmAdvSimd_8x12(
+                        A + (long)m * lda,
+                        B + n,
+                        C + (long)m * ldc + n,
+                        lda, ldb, ldc, K);
+                }
+
+                for (; n + 8 <= N; n += 8)
+                {
+                    MicroKernelGemmAdvSimd_8x8(
+                        A + (long)m * lda,
+                        B + n,
+                        C + (long)m * ldc + n,
+                        lda, ldb, ldc, K);
+                }
+
+                for (; n + 4 <= N; n += 4)
+                {
+                    MicroKernelGemmAdvSimd_4x4(
+                        A + (long)m * lda,
+                        B + n,
+                        C + (long)m * ldc + n,
+                        lda, ldb, ldc, K);
+                    MicroKernelGemmAdvSimd_4x4(
+                        A + (long)(m + 4) * lda,
+                        B + n,
+                        C + (long)(m + 4) * ldc + n,
+                        lda, ldb, ldc, K);
+                }
+
+                for (; n < N; n++)
+                {
+                    ScalarColumn(A + (long)m * lda, B + n, C + (long)m * ldc + n, lda, ldb, ldc, 8, K);
+                }
+            }
+
+            for (; m + 4 <= M; m += 4)
+            {
+                int n = 0;
+                for (; n + 8 <= N; n += 8)
+                {
+                    MicroKernelGemmAdvSimd_4x8(
+                        A + (long)m * lda,
+                        B + n,
+                        C + (long)m * ldc + n,
+                        lda, ldb, ldc, K);
+                }
+
+                for (; n + 4 <= N; n += 4)
+                {
+                    MicroKernelGemmAdvSimd_4x4(
+                        A + (long)m * lda,
+                        B + n,
+                        C + (long)m * ldc + n,
+                        lda, ldb, ldc, K);
+                }
+
+                for (; n < N; n++)
+                {
+                    ScalarColumn(A + (long)m * lda, B + n, C + (long)m * ldc + n, lda, ldb, ldc, 4, K);
+                }
+            }
+        }
         else if (AdvSimd.IsSupported || Vector128.IsHardwareAccelerated)
         {
             for (; m + 4 <= M; m += 4)
@@ -551,6 +621,188 @@ public static unsafe partial class GemmKernels
                 cRow[n] += sum;
             }
         }
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    public static void MicroKernelGemmAdvSimd_8x12(
+        float* A, float* B, float* C,
+        int lda, int ldb, int ldc,
+        int K)
+    {
+        // 24 accumulator regs + 3 B regs + 1 broadcast A reg = 28 <= 32 ARM64 NEON regs.
+        float* c0Ptr = C;
+        float* c1Ptr = c0Ptr + ldc;
+        float* c2Ptr = c1Ptr + ldc;
+        float* c3Ptr = c2Ptr + ldc;
+        float* c4Ptr = c3Ptr + ldc;
+        float* c5Ptr = c4Ptr + ldc;
+        float* c6Ptr = c5Ptr + ldc;
+        float* c7Ptr = c6Ptr + ldc;
+
+        Vector128<float> c00 = Vector128.Load(c0Ptr); Vector128<float> c01 = Vector128.Load(c0Ptr + 4); Vector128<float> c02 = Vector128.Load(c0Ptr + 8);
+        Vector128<float> c10 = Vector128.Load(c1Ptr); Vector128<float> c11 = Vector128.Load(c1Ptr + 4); Vector128<float> c12 = Vector128.Load(c1Ptr + 8);
+        Vector128<float> c20 = Vector128.Load(c2Ptr); Vector128<float> c21 = Vector128.Load(c2Ptr + 4); Vector128<float> c22 = Vector128.Load(c2Ptr + 8);
+        Vector128<float> c30 = Vector128.Load(c3Ptr); Vector128<float> c31 = Vector128.Load(c3Ptr + 4); Vector128<float> c32 = Vector128.Load(c3Ptr + 8);
+        Vector128<float> c40 = Vector128.Load(c4Ptr); Vector128<float> c41 = Vector128.Load(c4Ptr + 4); Vector128<float> c42 = Vector128.Load(c4Ptr + 8);
+        Vector128<float> c50 = Vector128.Load(c5Ptr); Vector128<float> c51 = Vector128.Load(c5Ptr + 4); Vector128<float> c52 = Vector128.Load(c5Ptr + 8);
+        Vector128<float> c60 = Vector128.Load(c6Ptr); Vector128<float> c61 = Vector128.Load(c6Ptr + 4); Vector128<float> c62 = Vector128.Load(c6Ptr + 8);
+        Vector128<float> c70 = Vector128.Load(c7Ptr); Vector128<float> c71 = Vector128.Load(c7Ptr + 4); Vector128<float> c72 = Vector128.Load(c7Ptr + 8);
+
+        float* a0 = A;
+        float* a1 = a0 + lda;
+        float* a2 = a1 + lda;
+        float* a3 = a2 + lda;
+        float* a4 = a3 + lda;
+        float* a5 = a4 + lda;
+        float* a6 = a5 + lda;
+        float* a7 = a6 + lda;
+        float* bPtr = B;
+
+        for (int k = 0; k < K; k++)
+        {
+            Vector128<float> b0 = Vector128.Load(bPtr);
+            Vector128<float> b1 = Vector128.Load(bPtr + 4);
+            Vector128<float> b2 = Vector128.Load(bPtr + 8);
+            bPtr += ldb;
+
+            Vector128<float> va = Vector128.Create(a0[k]);
+            c00 = AdvSimd.FusedMultiplyAdd(c00, va, b0); c01 = AdvSimd.FusedMultiplyAdd(c01, va, b1); c02 = AdvSimd.FusedMultiplyAdd(c02, va, b2);
+            va = Vector128.Create(a1[k]);
+            c10 = AdvSimd.FusedMultiplyAdd(c10, va, b0); c11 = AdvSimd.FusedMultiplyAdd(c11, va, b1); c12 = AdvSimd.FusedMultiplyAdd(c12, va, b2);
+            va = Vector128.Create(a2[k]);
+            c20 = AdvSimd.FusedMultiplyAdd(c20, va, b0); c21 = AdvSimd.FusedMultiplyAdd(c21, va, b1); c22 = AdvSimd.FusedMultiplyAdd(c22, va, b2);
+            va = Vector128.Create(a3[k]);
+            c30 = AdvSimd.FusedMultiplyAdd(c30, va, b0); c31 = AdvSimd.FusedMultiplyAdd(c31, va, b1); c32 = AdvSimd.FusedMultiplyAdd(c32, va, b2);
+            va = Vector128.Create(a4[k]);
+            c40 = AdvSimd.FusedMultiplyAdd(c40, va, b0); c41 = AdvSimd.FusedMultiplyAdd(c41, va, b1); c42 = AdvSimd.FusedMultiplyAdd(c42, va, b2);
+            va = Vector128.Create(a5[k]);
+            c50 = AdvSimd.FusedMultiplyAdd(c50, va, b0); c51 = AdvSimd.FusedMultiplyAdd(c51, va, b1); c52 = AdvSimd.FusedMultiplyAdd(c52, va, b2);
+            va = Vector128.Create(a6[k]);
+            c60 = AdvSimd.FusedMultiplyAdd(c60, va, b0); c61 = AdvSimd.FusedMultiplyAdd(c61, va, b1); c62 = AdvSimd.FusedMultiplyAdd(c62, va, b2);
+            va = Vector128.Create(a7[k]);
+            c70 = AdvSimd.FusedMultiplyAdd(c70, va, b0); c71 = AdvSimd.FusedMultiplyAdd(c71, va, b1); c72 = AdvSimd.FusedMultiplyAdd(c72, va, b2);
+        }
+
+        Vector128.Store(c00, c0Ptr); Vector128.Store(c01, c0Ptr + 4); Vector128.Store(c02, c0Ptr + 8);
+        Vector128.Store(c10, c1Ptr); Vector128.Store(c11, c1Ptr + 4); Vector128.Store(c12, c1Ptr + 8);
+        Vector128.Store(c20, c2Ptr); Vector128.Store(c21, c2Ptr + 4); Vector128.Store(c22, c2Ptr + 8);
+        Vector128.Store(c30, c3Ptr); Vector128.Store(c31, c3Ptr + 4); Vector128.Store(c32, c3Ptr + 8);
+        Vector128.Store(c40, c4Ptr); Vector128.Store(c41, c4Ptr + 4); Vector128.Store(c42, c4Ptr + 8);
+        Vector128.Store(c50, c5Ptr); Vector128.Store(c51, c5Ptr + 4); Vector128.Store(c52, c5Ptr + 8);
+        Vector128.Store(c60, c6Ptr); Vector128.Store(c61, c6Ptr + 4); Vector128.Store(c62, c6Ptr + 8);
+        Vector128.Store(c70, c7Ptr); Vector128.Store(c71, c7Ptr + 4); Vector128.Store(c72, c7Ptr + 8);
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    public static void MicroKernelGemmAdvSimd_8x8(
+        float* A, float* B, float* C,
+        int lda, int ldb, int ldc,
+        int K)
+    {
+        float* c0Ptr = C;
+        float* c1Ptr = c0Ptr + ldc;
+        float* c2Ptr = c1Ptr + ldc;
+        float* c3Ptr = c2Ptr + ldc;
+        float* c4Ptr = c3Ptr + ldc;
+        float* c5Ptr = c4Ptr + ldc;
+        float* c6Ptr = c5Ptr + ldc;
+        float* c7Ptr = c6Ptr + ldc;
+
+        Vector128<float> c00 = Vector128.Load(c0Ptr); Vector128<float> c01 = Vector128.Load(c0Ptr + 4);
+        Vector128<float> c10 = Vector128.Load(c1Ptr); Vector128<float> c11 = Vector128.Load(c1Ptr + 4);
+        Vector128<float> c20 = Vector128.Load(c2Ptr); Vector128<float> c21 = Vector128.Load(c2Ptr + 4);
+        Vector128<float> c30 = Vector128.Load(c3Ptr); Vector128<float> c31 = Vector128.Load(c3Ptr + 4);
+        Vector128<float> c40 = Vector128.Load(c4Ptr); Vector128<float> c41 = Vector128.Load(c4Ptr + 4);
+        Vector128<float> c50 = Vector128.Load(c5Ptr); Vector128<float> c51 = Vector128.Load(c5Ptr + 4);
+        Vector128<float> c60 = Vector128.Load(c6Ptr); Vector128<float> c61 = Vector128.Load(c6Ptr + 4);
+        Vector128<float> c70 = Vector128.Load(c7Ptr); Vector128<float> c71 = Vector128.Load(c7Ptr + 4);
+
+        float* a0 = A;
+        float* a1 = a0 + lda;
+        float* a2 = a1 + lda;
+        float* a3 = a2 + lda;
+        float* a4 = a3 + lda;
+        float* a5 = a4 + lda;
+        float* a6 = a5 + lda;
+        float* a7 = a6 + lda;
+        float* bPtr = B;
+
+        for (int k = 0; k < K; k++)
+        {
+            Vector128<float> b0 = Vector128.Load(bPtr);
+            Vector128<float> b1 = Vector128.Load(bPtr + 4);
+            bPtr += ldb;
+
+            Vector128<float> va = Vector128.Create(a0[k]);
+            c00 = AdvSimd.FusedMultiplyAdd(c00, va, b0); c01 = AdvSimd.FusedMultiplyAdd(c01, va, b1);
+            va = Vector128.Create(a1[k]);
+            c10 = AdvSimd.FusedMultiplyAdd(c10, va, b0); c11 = AdvSimd.FusedMultiplyAdd(c11, va, b1);
+            va = Vector128.Create(a2[k]);
+            c20 = AdvSimd.FusedMultiplyAdd(c20, va, b0); c21 = AdvSimd.FusedMultiplyAdd(c21, va, b1);
+            va = Vector128.Create(a3[k]);
+            c30 = AdvSimd.FusedMultiplyAdd(c30, va, b0); c31 = AdvSimd.FusedMultiplyAdd(c31, va, b1);
+            va = Vector128.Create(a4[k]);
+            c40 = AdvSimd.FusedMultiplyAdd(c40, va, b0); c41 = AdvSimd.FusedMultiplyAdd(c41, va, b1);
+            va = Vector128.Create(a5[k]);
+            c50 = AdvSimd.FusedMultiplyAdd(c50, va, b0); c51 = AdvSimd.FusedMultiplyAdd(c51, va, b1);
+            va = Vector128.Create(a6[k]);
+            c60 = AdvSimd.FusedMultiplyAdd(c60, va, b0); c61 = AdvSimd.FusedMultiplyAdd(c61, va, b1);
+            va = Vector128.Create(a7[k]);
+            c70 = AdvSimd.FusedMultiplyAdd(c70, va, b0); c71 = AdvSimd.FusedMultiplyAdd(c71, va, b1);
+        }
+
+        Vector128.Store(c00, c0Ptr); Vector128.Store(c01, c0Ptr + 4);
+        Vector128.Store(c10, c1Ptr); Vector128.Store(c11, c1Ptr + 4);
+        Vector128.Store(c20, c2Ptr); Vector128.Store(c21, c2Ptr + 4);
+        Vector128.Store(c30, c3Ptr); Vector128.Store(c31, c3Ptr + 4);
+        Vector128.Store(c40, c4Ptr); Vector128.Store(c41, c4Ptr + 4);
+        Vector128.Store(c50, c5Ptr); Vector128.Store(c51, c5Ptr + 4);
+        Vector128.Store(c60, c6Ptr); Vector128.Store(c61, c6Ptr + 4);
+        Vector128.Store(c70, c7Ptr); Vector128.Store(c71, c7Ptr + 4);
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    public static void MicroKernelGemmAdvSimd_4x8(
+        float* A, float* B, float* C,
+        int lda, int ldb, int ldc,
+        int K)
+    {
+        float* c0Ptr = C;
+        float* c1Ptr = c0Ptr + ldc;
+        float* c2Ptr = c1Ptr + ldc;
+        float* c3Ptr = c2Ptr + ldc;
+
+        Vector128<float> c00 = Vector128.Load(c0Ptr); Vector128<float> c01 = Vector128.Load(c0Ptr + 4);
+        Vector128<float> c10 = Vector128.Load(c1Ptr); Vector128<float> c11 = Vector128.Load(c1Ptr + 4);
+        Vector128<float> c20 = Vector128.Load(c2Ptr); Vector128<float> c21 = Vector128.Load(c2Ptr + 4);
+        Vector128<float> c30 = Vector128.Load(c3Ptr); Vector128<float> c31 = Vector128.Load(c3Ptr + 4);
+
+        float* a0 = A;
+        float* a1 = a0 + lda;
+        float* a2 = a1 + lda;
+        float* a3 = a2 + lda;
+        float* bPtr = B;
+
+        for (int k = 0; k < K; k++)
+        {
+            Vector128<float> b0 = Vector128.Load(bPtr);
+            Vector128<float> b1 = Vector128.Load(bPtr + 4);
+            bPtr += ldb;
+
+            Vector128<float> va = Vector128.Create(a0[k]);
+            c00 = AdvSimd.FusedMultiplyAdd(c00, va, b0); c01 = AdvSimd.FusedMultiplyAdd(c01, va, b1);
+            va = Vector128.Create(a1[k]);
+            c10 = AdvSimd.FusedMultiplyAdd(c10, va, b0); c11 = AdvSimd.FusedMultiplyAdd(c11, va, b1);
+            va = Vector128.Create(a2[k]);
+            c20 = AdvSimd.FusedMultiplyAdd(c20, va, b0); c21 = AdvSimd.FusedMultiplyAdd(c21, va, b1);
+            va = Vector128.Create(a3[k]);
+            c30 = AdvSimd.FusedMultiplyAdd(c30, va, b0); c31 = AdvSimd.FusedMultiplyAdd(c31, va, b1);
+        }
+
+        Vector128.Store(c00, c0Ptr); Vector128.Store(c01, c0Ptr + 4);
+        Vector128.Store(c10, c1Ptr); Vector128.Store(c11, c1Ptr + 4);
+        Vector128.Store(c20, c2Ptr); Vector128.Store(c21, c2Ptr + 4);
+        Vector128.Store(c30, c3Ptr); Vector128.Store(c31, c3Ptr + 4);
     }
 
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
