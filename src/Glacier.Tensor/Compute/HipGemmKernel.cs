@@ -16,12 +16,14 @@ using Glacier.Tensor.Core;
 
 /// <summary>
 /// Bare-metal AMD ROCm / HIP compute kernels backed by an embedded multi-architecture Code Object V5 (<c>.hsaco</c>) bundle.
-/// Supports Wave32 (RDNA 2/3/3.5/4, including Radeon 890M <c>gfx1150</c>) and Wave64 (CDNA <c>gfx90a/942/950</c>)
+/// Supports Wave32 (RDNA 3/3.5/4 WMMA, including Radeon 890M <c>gfx1150</c>) and Wave64 (CDNA <c>gfx90a/942/950</c> MFMA)
 /// for FP32, FP16 (<see cref="Half"/>), and BF16 (<see cref="BFloat16"/>) GEMM as well as FlashAttention-style tiled attention.
 /// </summary>
 internal static unsafe class HipGemmKernel
 {
     private const string EmbeddedHsacoSuffix = "glacier_tensor_kernels.hsaco";
+    private const nuint MinScratchAllocBytes = 4096u;
+    private const nuint MaxCachedScratchBytes = 256u * 1024u * 1024u;
 
     private static readonly Lock s_lock = new();
     private static volatile bool s_initialized;
@@ -34,6 +36,85 @@ internal static unsafe class HipGemmKernel
     private static IntPtr s_fnGemmBf16Bf16;
     private static IntPtr s_fnGemmBf16F32;
     private static IntPtr s_fnFlashAttentionF32;
+    private static IntPtr s_fnFlashAttentionD64;
+    private static HipScratchWorkspace? s_scratch;
+
+    private sealed class HipScratchWorkspace
+    {
+        public IntPtr DevA;
+        public IntPtr DevB;
+        public IntPtr DevC;
+        public nuint CapA;
+        public nuint CapB;
+        public nuint CapC;
+        public IntPtr Stream;
+
+        public nuint TotalCapacityBytes => CapA + CapB + CapC;
+
+        public void EnsureCapacity(AmdRdnaEngine engine, nuint bytesA, nuint bytesB, nuint bytesC)
+        {
+            EnsureEngineContextCurrent(engine);
+            if (Stream == IntPtr.Zero)
+            {
+                if (HipDriver.StreamCreateWithFlags(out IntPtr newStream, HipDriver.HIP_STREAM_NON_BLOCKING) == 0 && newStream != IntPtr.Zero)
+                {
+                    Stream = newStream;
+                }
+            }
+
+            EnsureBuffer(ref DevA, ref CapA, bytesA);
+            EnsureBuffer(ref DevB, ref CapB, bytesB);
+            EnsureBuffer(ref DevC, ref CapC, bytesC);
+        }
+
+        private static void EnsureBuffer(ref IntPtr devPtr, ref nuint capacity, nuint requiredBytes)
+        {
+            if (devPtr != IntPtr.Zero && capacity >= requiredBytes)
+                return;
+
+            if (devPtr != IntPtr.Zero)
+            {
+                HipDriver.Free(devPtr);
+                devPtr = IntPtr.Zero;
+                capacity = 0;
+            }
+
+            nuint alignedBytes = Math.Max(MinScratchAllocBytes, (requiredBytes + 4095u) & ~(nuint)4095u);
+            int res = HipDriver.Malloc(out IntPtr newPtr, alignedBytes);
+            if (res != 0 || newPtr == IntPtr.Zero)
+                throw new OutOfMemoryException($"Failed to allocate {alignedBytes} bytes in AMD HIP scratch memory (error {res}).");
+
+            devPtr = newPtr;
+            capacity = alignedBytes;
+        }
+
+        public void Dispose(AmdRdnaEngine? engine)
+        {
+            if (DevA == IntPtr.Zero && DevB == IntPtr.Zero && DevC == IntPtr.Zero && Stream == IntPtr.Zero)
+                return;
+
+            if (engine != null && engine.IsInitialized && HipDriver.IsAvailable())
+            {
+                EnsureEngineContextCurrent(engine);
+                if (Stream != IntPtr.Zero)
+                {
+                    HipDriver.StreamSynchronize(Stream);
+                    HipDriver.StreamDestroy(Stream);
+                }
+                if (DevC != IntPtr.Zero) HipDriver.Free(DevC);
+                if (DevB != IntPtr.Zero) HipDriver.Free(DevB);
+                if (DevA != IntPtr.Zero) HipDriver.Free(DevA);
+            }
+
+            Stream = IntPtr.Zero;
+            DevA = IntPtr.Zero;
+            DevB = IntPtr.Zero;
+            DevC = IntPtr.Zero;
+            CapA = 0;
+            CapB = 0;
+            CapC = 0;
+        }
+    }
 
     static HipGemmKernel()
     {
@@ -44,10 +125,31 @@ internal static unsafe class HipGemmKernel
     public static string DeviceName => EnsureInitialized() && s_engine != null ? s_engine.DeviceInfo.DeviceName : string.Empty;
     internal static AmdRdnaEngine? Engine => EnsureInitialized() ? s_engine : null;
 
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static void EnsureEngineContextCurrent(AmdRdnaEngine engine)
+    {
+        if (engine.ContextHandle != IntPtr.Zero)
+        {
+            HipDriver.CtxSetCurrent(engine.ContextHandle);
+        }
+        else
+        {
+            HipDriver.SetDevice(engine.DeviceOrdinal);
+        }
+    }
+
     private static void Cleanup()
     {
         lock (s_lock)
         {
+            s_available = false;
+            if (s_scratch != null)
+            {
+                try { s_scratch.Dispose(s_engine); }
+                catch (Exception ex) { _ = ex; }
+                s_scratch = null;
+            }
+
             if (s_engine != null && s_module != IntPtr.Zero)
             {
                 try { s_engine.UnloadModule(s_module); }
@@ -60,6 +162,7 @@ internal static unsafe class HipGemmKernel
             s_fnGemmBf16Bf16 = IntPtr.Zero;
             s_fnGemmBf16F32 = IntPtr.Zero;
             s_fnFlashAttentionF32 = IntPtr.Zero;
+            s_fnFlashAttentionD64 = IntPtr.Zero;
 
             if (s_engine != null)
             {
@@ -67,7 +170,6 @@ internal static unsafe class HipGemmKernel
                 catch (Exception ex) { _ = ex; }
                 s_engine = null;
             }
-            s_available = false;
             s_initialized = false;
         }
     }
@@ -104,12 +206,27 @@ internal static unsafe class HipGemmKernel
 
     private static void CleanupHandlesLocked()
     {
+        if (s_scratch != null)
+        {
+            try { s_scratch.Dispose(s_engine); }
+            catch (Exception ex) { _ = ex; }
+            s_scratch = null;
+        }
+
         if (s_engine != null && s_module != IntPtr.Zero)
         {
             try { s_engine.UnloadModule(s_module); }
             catch (Exception ex) { _ = ex; }
             s_module = IntPtr.Zero;
         }
+        s_fnGemmFp32 = IntPtr.Zero;
+        s_fnGemmFp16F16 = IntPtr.Zero;
+        s_fnGemmFp16F32 = IntPtr.Zero;
+        s_fnGemmBf16Bf16 = IntPtr.Zero;
+        s_fnGemmBf16F32 = IntPtr.Zero;
+        s_fnFlashAttentionF32 = IntPtr.Zero;
+        s_fnFlashAttentionD64 = IntPtr.Zero;
+
         if (s_engine != null)
         {
             try { s_engine.Dispose(); }
@@ -145,6 +262,10 @@ internal static unsafe class HipGemmKernel
         s_fnGemmBf16Bf16 = engine.GetFunction(mod, "gemm_bf16_bf16");
         s_fnGemmBf16F32 = engine.GetFunction(mod, "gemm_bf16_f32");
         s_fnFlashAttentionF32 = engine.GetFunction(mod, "flash_attention_fwd_f32");
+        if (HipDriver.ModuleGetFunction(out IntPtr fnFaD64, mod, "flash_attention_fwd_f32_d64") == 0)
+        {
+            s_fnFlashAttentionD64 = fnFaD64;
+        }
 
         return s_fnGemmFp32 != IntPtr.Zero;
     }
@@ -282,19 +403,64 @@ internal static unsafe class HipGemmKernel
             var bSrc = bContig ?? b;
             var cDst = cContig ?? c;
 
-            using var bufA = GpuBuffer<TA>.AllocateHip(s_engine, checked((int)aSrc.ElementCount));
-            using var bufB = GpuBuffer<TB>.AllocateHip(s_engine, checked((int)bSrc.ElementCount));
-            using var bufC = GpuBuffer<TC>.AllocateHip(s_engine, checked((int)cDst.ElementCount));
+            ReadOnlySpan<TA> spanA = aSrc.AsSpan();
+            ReadOnlySpan<TB> spanB = bSrc.AsSpan();
+            Span<TC> spanC = cDst.AsSpan();
 
-            bufA.CopyFromHost(aSrc.AsSpan());
-            bufB.CopyFromHost(bSrc.AsSpan());
+            nuint bytesA = checked((nuint)((ulong)spanA.Length * (ulong)sizeof(TA)));
+            nuint bytesB = checked((nuint)((ulong)spanB.Length * (ulong)sizeof(TB)));
+            nuint bytesC = checked((nuint)((ulong)spanC.Length * (ulong)sizeof(TC)));
 
-            if (!LaunchGemmKernel(fn, bufA.DevicePointer, bufB.DevicePointer, bufC.DevicePointer, (uint)m, (uint)n, (uint)k, transposeA, transposeB, IntPtr.Zero))
+            lock (s_lock)
             {
-                return false;
+                if (!s_available || s_engine == null || !s_engine.IsInitialized)
+                    return false;
+
+                HipScratchWorkspace ws = s_scratch ??= new HipScratchWorkspace();
+                try
+                {
+                    ws.EnsureCapacity(s_engine, bytesA, bytesB, bytesC);
+                    IntPtr stream = ws.Stream;
+
+                    fixed (TA* pA = spanA)
+                    fixed (TB* pB = spanB)
+                    fixed (TC* pC = spanC)
+                    {
+                        bool asyncInFlight = false;
+                        try
+                        {
+                            HipDriver.Check(HipDriver.MemcpyHtoDAsync(ws.DevA, (IntPtr)pA, bytesA, stream), "hipMemcpyHtoDAsync(A)");
+                            asyncInFlight = true;
+                            HipDriver.Check(HipDriver.MemcpyHtoDAsync(ws.DevB, (IntPtr)pB, bytesB, stream), "hipMemcpyHtoDAsync(B)");
+
+                            if (!LaunchGemmKernelLocked(s_engine, fn, ws.DevA, ws.DevB, ws.DevC, (uint)m, (uint)n, (uint)k, transposeA, transposeB, stream, synchronizeWhenDefaultStream: false))
+                            {
+                                return false;
+                            }
+
+                            HipDriver.Check(HipDriver.MemcpyDtoHAsync((IntPtr)pC, ws.DevC, bytesC, stream), "hipMemcpyDtoHAsync(C)");
+                            HipDriver.Check(HipDriver.StreamSynchronize(stream), "hipStreamSynchronize");
+                            asyncInFlight = false;
+                        }
+                        finally
+                        {
+                            if (asyncInFlight)
+                            {
+                                HipDriver.StreamSynchronize(stream);
+                            }
+                        }
+                    }
+                }
+                finally
+                {
+                    if (ws.TotalCapacityBytes > MaxCachedScratchBytes)
+                    {
+                        ws.Dispose(s_engine);
+                        s_scratch = null;
+                    }
+                }
             }
 
-            bufC.CopyToHost(cDst.AsSpan());
             if (cContig != null)
             {
                 Tensor<TC>.CopyElements(cContig, c);
@@ -343,46 +509,68 @@ internal static unsafe class HipGemmKernel
         bool transposeB,
         IntPtr stream)
     {
-        if (s_engine == null || !s_engine.IsInitialized)
-            return false;
-
-        uint tA = transposeA ? 1u : 0u;
-        uint tB = transposeB ? 1u : 0u;
-        uint gridX = (n + 63u) / 64u;
-        uint gridY = (m + 63u) / 64u;
-
         lock (s_lock)
         {
-            try
-            {
-                Span<IntPtr> kParams = stackalloc IntPtr[8];
-                kParams[0] = (IntPtr)(&devA);
-                kParams[1] = (IntPtr)(&devB);
-                kParams[2] = (IntPtr)(&devC);
-                kParams[3] = (IntPtr)(&m);
-                kParams[4] = (IntPtr)(&n);
-                kParams[5] = (IntPtr)(&k);
-                kParams[6] = (IntPtr)(&tA);
-                kParams[7] = (IntPtr)(&tB);
-
-                s_engine.LaunchKernel(
-                    fn,
-                    gridX, gridY, 1u,
-                    16u, 16u, 1u,
-                    sharedMemBytes: 0u,
-                    stream: stream,
-                    kernelParams: kParams);
-
-                if (stream == IntPtr.Zero)
-                {
-                    DeviceSync.SynchronizeHip(deviceOrdinal: s_engine.DeviceOrdinal);
-                }
-                return true;
-            }
-            catch
-            {
+            if (s_engine == null || !s_engine.IsInitialized)
                 return false;
+
+            return LaunchGemmKernelLocked(s_engine, fn, devA, devB, devC, m, n, k, transposeA, transposeB, stream, synchronizeWhenDefaultStream: true);
+        }
+    }
+
+    private static bool LaunchGemmKernelLocked(
+        AmdRdnaEngine engine,
+        IntPtr fn,
+        IntPtr devA,
+        IntPtr devB,
+        IntPtr devC,
+        uint m,
+        uint n,
+        uint k,
+        bool transposeA,
+        bool transposeB,
+        IntPtr stream,
+        bool synchronizeWhenDefaultStream)
+    {
+        uint tA = transposeA ? 1u : 0u;
+        uint tB = transposeB ? 1u : 0u;
+
+        bool isFp32 = fn == s_fnGemmFp32;
+        uint tileM = isFp32 ? 64u : 128u;
+        uint tileN = 128u;
+        uint blockX = isFp32 ? 128u : 256u;
+        uint gridX = (n + tileN - 1u) / tileN;
+        uint gridY = (m + tileM - 1u) / tileM;
+
+        try
+        {
+            Span<IntPtr> kParams = stackalloc IntPtr[8];
+            kParams[0] = (IntPtr)(&devA);
+            kParams[1] = (IntPtr)(&devB);
+            kParams[2] = (IntPtr)(&devC);
+            kParams[3] = (IntPtr)(&m);
+            kParams[4] = (IntPtr)(&n);
+            kParams[5] = (IntPtr)(&k);
+            kParams[6] = (IntPtr)(&tA);
+            kParams[7] = (IntPtr)(&tB);
+
+            engine.LaunchKernel(
+                fn,
+                gridX, gridY, 1u,
+                blockX, 1u, 1u,
+                sharedMemBytes: 0u,
+                stream: stream,
+                kernelParams: kParams);
+
+            if (synchronizeWhenDefaultStream && stream == IntPtr.Zero)
+            {
+                HipDriver.Check(HipDriver.StreamSynchronize(IntPtr.Zero), "hipStreamSynchronize");
             }
+            return true;
+        }
+        catch
+        {
+            return false;
         }
     }
 
@@ -412,7 +600,9 @@ internal static unsafe class HipGemmKernel
     {
         if (!EnsureInitialized() || s_engine == null || s_fnFlashAttentionF32 == IntPtr.Zero)
             return false;
-        if (headDimK > 256 || headDimV > 256)
+        if (headDimK <= 0 || headDimV <= 0 || headDimK > 256 || headDimV > 256)
+            return false;
+        if (batch <= 0 || headsQ <= 0 || headsKv <= 0 || seqQ <= 0 || seqK <= 0 || (headsQ % headsKv) != 0)
             return false;
 
         uint uBatch = (uint)batch;
@@ -430,12 +620,16 @@ internal static unsafe class HipGemmKernel
         uint uMaskD2 = (uint)maskDim2;
         uint uMaskD3 = (uint)maskDim3;
 
-        int warpSize = Math.Max(32, s_engine.DeviceInfo.WarpSize);
-        uint warpsPerBlock = (uint)(128 / warpSize);
-        uint gridX = (uSeqQ + warpsPerBlock - 1u) / warpsPerBlock;
+        bool useD64 = headDimK <= 64 && headDimV <= 64 && s_fnFlashAttentionD64 != IntPtr.Zero;
+        IntPtr fn = useD64 ? s_fnFlashAttentionD64 : s_fnFlashAttentionF32;
+        uint qRowsPerBlock = useD64 ? 64u : 32u;
+        uint gridX = (uSeqQ + qRowsPerBlock - 1u) / qRowsPerBlock;
 
         lock (s_lock)
         {
+            if (s_engine == null || !s_engine.IsInitialized)
+                return false;
+
             try
             {
                 Span<IntPtr> kParams = stackalloc IntPtr[21];
@@ -462,7 +656,7 @@ internal static unsafe class HipGemmKernel
                 kParams[20] = (IntPtr)(&uMaskD3);
 
                 s_engine.LaunchKernel(
-                    s_fnFlashAttentionF32,
+                    fn,
                     gridX, uHeadsQ, uBatch,
                     128u, 1u, 1u,
                     sharedMemBytes: 0u,
@@ -471,7 +665,7 @@ internal static unsafe class HipGemmKernel
 
                 if (stream == IntPtr.Zero)
                 {
-                    DeviceSync.SynchronizeHip(deviceOrdinal: s_engine.DeviceOrdinal);
+                    HipDriver.Check(HipDriver.StreamSynchronize(IntPtr.Zero), "hipStreamSynchronize");
                 }
                 return true;
             }
