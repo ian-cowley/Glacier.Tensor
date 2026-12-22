@@ -2,22 +2,19 @@
 
 All measurements below come from physical hardware execution using the `Glacier.Tensor.Benchmarks` harness.
 
-## Test Environment
+## Test Environments
 
-- **CPU:** AMD Ryzen AI 9 HX 370 (12 cores / 24 threads, Zen 5, AVX-512)
-- **Discrete GPU:** NVIDIA GeForce RTX 4060 Laptop GPU (8 GB GDDR6, `sm_89`)
-- **Integrated GPU:** AMD Radeon 890M Graphics (RDNA 3.5 `gfx1150`, ROCm/HIP COv5 + Vulkan 1.3 + D3D12)
-- **RAM:** 31 GB
-- **OS:** Windows 11 (`10.0.26300.0`)
-- **Runtime:** `.NET 10.0.15` / `.NET 10.0.16` (Release x64)
+- **Windows 11 Dual-GPU Workstation (`local`):** AMD Ryzen AI 9 HX 370 (12C/24T, Zen 5, AVX-512, 31 GB RAM, Windows 11 `10.0.26300.0`), NVIDIA GeForce RTX 4060 Laptop GPU (8 GB GDDR6, `sm_89` CUDA + Vulkan 1.3 + D3D12), AMD Radeon 890M Graphics (16 CUs / 8 WGPs, RDNA 3.5 `gfx1150`, ROCm/HIP COv5 `amdhip64_7.dll` + Vulkan 1.3 + D3D12), `.NET 10.0.15` / `10.0.16` (Release x64)
+- **EVO-X1 Linux Workstation (`fedora200`):** AMD Ryzen AI 9 HX 370 (12C/24T, Zen 5, AVX-512, 48 GB LPDDR5X, Fedora 45 Linux), AMD Radeon 890M Graphics (`gfx1150`, ROCm 7.2 `libamdhip64.so` + Mesa RADV Vulkan), `.NET 10.0.15` / `10.0.16` (Release x64)
+- **Apple Silicon M6 Mac Mini (`m6`):** Apple M6 (12 CPU cores: 2 Super + 4 Performance + 6 Efficiency, `AdvSimd.Arm64`; 12 GPU cores, `MTLGPUFamilyApple11` Metal 4; 32 GiB UMA, `24.96 GiB` `recommendedMaxWorkingSetSize`), `macOS 27.3.0`, `.NET 10.0.16` (Release `Arm64`)
 
 ## Reproduce Locally
 
 ```bash
-# Full console benchmark suite (CPU GEMM, Autograd MLP, LoRA layers, CUDA, FP64 Ozaki-II, D3D12, Vulkan, v2.0.0 suite)
+# Full console benchmark suite (CPU GEMM, Autograd MLP, LoRA layers, CUDA, FP64 Ozaki-II, D3D12, Vulkan, v2.1.0 suite)
 dotnet run --project benchmarks/Glacier.Tensor.Benchmarks/Glacier.Tensor.Benchmarks.csproj -c Release
 
-# v2.0.0 multi-backend resident, FP16/BF16 GEMM, FlashAttention & CheckpointScope suite only
+# v2.1.0 multi-backend resident, FP16/BF16 GEMM, FlashAttention & CheckpointScope suite only
 dotnet run --project benchmarks/Glacier.Tensor.Benchmarks/Glacier.Tensor.Benchmarks.csproj -c Release -- --v2
 
 # IEEE FP64 Ozaki-II INT8-CRT vs native cublasDgemm vs CPU AVX-512 only
@@ -31,14 +28,16 @@ dotnet run --project benchmarks/Glacier.Tensor.Benchmarks/Glacier.Tensor.Benchma
 
 ## 1. CPU Cache-Blocked GEMM (`GemmKernels.MatMul`)
 
-Uses an `8x32` 4x-unrolled AVX-512 microkernel (`16` ZMM accumulators), per-split B-panel packing across `128`-wide blocks to avoid redundant copies across `M` blocks, and skips reading `C` on the first `K` tile.
+Uses an `8x32` 4x-unrolled AVX-512 microkernel (`16` ZMM accumulators) on x86-64 and an `8x12` (`24`-accumulator) `AdvSimd.Arm64` NEON microkernel on Apple Silicon, with per-split B-panel packing across `128`-wide blocks to avoid redundant copies across `M` blocks and zero-init `C` writes on the first `K` tile.
 
-| Matrix Size | Average Latency | Throughput |
-| :--- | ---: | ---: |
-| `256 x 256` FP32 | `0.16 ms` | **209.57 GFLOPS** |
-| `512 x 512` FP32 | `0.64 ms` | **416.64 GFLOPS** |
-| `1024 x 1024` FP32 | `3.75 ms` | **572.98 GFLOPS** |
-| `2048 x 2048` FP32 | `21.46 ms` | **800.70 GFLOPS** |
+| Host & ISA | Matrix Size | Average Latency | Throughput |
+| :--- | :--- | ---: | ---: |
+| **Ryzen AI 9 HX 370** *(AVX-512, Win11)* | `256 x 256` FP32 | `0.16 ms` | **209.57 GFLOPS** |
+| **Ryzen AI 9 HX 370** *(AVX-512, Win11)* | `512 x 512` FP32 | `0.64 ms` | **416.64 GFLOPS** |
+| **Ryzen AI 9 HX 370** *(AVX-512, Win11)* | `1024 x 1024` FP32 | `3.75 ms` (`3.46 ms` fleet) | **572.98 GFLOPS** (**621.5 GFLOPS** fleet) |
+| **Ryzen AI 9 HX 370** *(AVX-512, Win11)* | `2048 x 2048` FP32 | `21.46 ms` | **800.70 GFLOPS** |
+| **Apple M6** *(`AdvSimd.Arm64` 12C, macOS 27.3)* | `1024 x 1024` FP32 | `3.79 ms` | **566.1 GFLOPS** |
+| **EVO-X1 HX 370** *(AVX-512, Fedora 45)* | `1024 x 1024` FP32 | `4.36 ms` | **492.2 GFLOPS** |
 
 ## 2. Autograd Training, Activation/Loss Kernels & CPU LoRA Steps
 
@@ -118,33 +117,40 @@ Measured with BenchmarkDotNet v0.15.8 (`ShortRun`, `IterationCount=3`, `WarmupCo
 
 ---
 
-## 7. Glacier.Tensor v2.0.0 Multi-Backend, Mixed-Precision, FlashAttention & Checkpoint Benchmarks
+## 7. Glacier.Tensor v2.1.0 Multi-Backend, Mixed-Precision, FlashAttention & Checkpoint Benchmarks
 
-Measured via `--v2` in Release x64 on the same dual-GPU host (NVIDIA GeForce RTX 4060 Laptop GPU `sm_89` + AMD Radeon 890M `gfx1150` + Ryzen AI 9 HX 370 CPU):
+Measured in Release across **NVIDIA GeForce RTX 4060 Laptop GPU (`sm_89`)**, **AMD Radeon 890M (`gfx1150`)** on both EVO-X1 Fedora 45 (ROCm 7.2 `libamdhip64.so`) and Windows 11 (`amdhip64_7.dll`, 7-architecture Code Object V5 `.hsaco` across `gfx1100`/`gfx1150`/`gfx1200`/`gfx1201`/`gfx90a`/`gfx942`/`gfx950`), and **Apple M6 Metal 4 (`MTLGPUFamilyApple11`)** on macOS 27.3 (16 KiB page-aligned zero-copy `newBufferWithBytesNoCopy:` UMA + `mpp::tensor_ops::matmul2d` Neural Accelerators and `64x64` `simdgroup_matrix`):
 
-### 7.1 Multi-Backend Resident `Float32` GEMM (`1024 x 1024`, `DeviceResidentTensor<float>`)
+### 7.1 Multi-Backend `Float32` GEMM (`1024³` & `2048³`)
 
-| Backend | Hardware Device | Average Latency | Throughput |
+| Backend | Hardware Device & Host | `1024 x 1024` Latency / Throughput | `2048 x 2048` Latency / Throughput |
 | :--- | :--- | ---: | ---: |
-| **CUDA** | NVIDIA GeForce RTX 4060 Laptop GPU | `0.272 ms` | **7,883.6 GFLOPS (`7.88 TFLOPS`)** |
-| **Vulkan 1.3** | NVIDIA GeForce RTX 4060 Laptop GPU | `0.557 ms` | **3,853.6 GFLOPS (`3.85 TFLOPS`)** |
-| **Direct3D 12** | AMD Radeon 890M Graphics | `1.349 ms` | **1,592.0 GFLOPS (`1.59 TFLOPS`)** |
-| **AMD ROCm/HIP (`gfx1150`)** | AMD Radeon 890M Graphics | `1.819 ms` | **1,180.7 GFLOPS (`1.18 TFLOPS`)** |
+| **CUDA** | NVIDIA RTX 4060 Laptop (`sm_89`, Win11 Resident) | `0.272 ms` · **7.88 TFLOPS** (`7,883.6 GF`) | `1.839 ms` · **9.34 TFLOPS** (`9,341.5 GF`) |
+| **Vulkan 1.3** | NVIDIA RTX 4060 Laptop (Win11 Resident) | `0.557 ms` · **3.85 TFLOPS** (`3,853.6 GF`) | `3.440 ms` · **4.99 TFLOPS** (`4,994.7 GF`) |
+| **Apple Metal 4 (`Apple11`)** | Apple M6 (12 GPU cores, macOS 27.3 Zero-Copy UMA) | `0.605 ms` · **3.55 TFLOPS** (`3,549.0 GF`) | `3.599 ms` · **4.77 TFLOPS** (`4,773.7 GF`) |
+| **AMD ROCm/HIP (`gfx1150`)** | AMD Radeon 890M (EVO-X1 Linux ROCm 7.2 Resident) | `0.595 ms` · **3.61 TFLOPS** | `4.855 ms` · **3.54 TFLOPS** |
+| **AMD ROCm/HIP (`gfx1150`)** | AMD Radeon 890M (Windows 11 `amdhip64_7.dll` Resident) | `0.791 ms` · **2.71 TFLOPS** | `4.256 ms` · **4.04 TFLOPS** |
+| **Direct3D 12** | AMD Radeon 890M (`--v2` Win11 Resident) | `1.349 ms` · **1.59 TFLOPS** (`1,592.0 GF`) | — |
 
-### 7.2 Native Mixed-Precision Resident GEMM (`1024 x 1024`)
+*On Apple M6, 16 KiB page-aligned `NativeMemoryBlock<float>` buffers bind directly via cached zero-copy `MTLResourceStorageModeShared` leases, so host `AcceleratedMatMul` (`3.55 / 4.77 TFLOPS`) and `DeviceResidentTensor` (`3.54 / 4.76 TFLOPS`) match within `0.2%`.*
 
-| Backend & Precision | Kernel Path | Average Latency | Throughput |
-| :--- | :--- | ---: | ---: |
-| **CUDA `Half` (`FP16 -> FP16`)** | Embedded `sm_75` Tensor Core / tiled PTX | `0.417 ms` | **5,153.4 GFLOPS (`5.15 TFLOPS`)** |
-| **CUDA `BFloat16` (`BF16 -> BF16`)** | Embedded `sm_80` Tensor Core / tiled PTX | `0.460 ms` | **4,667.8 GFLOPS (`4.67 TFLOPS`)** |
-| **AMD HIP `Half` (`FP16 -> FP16`)** | Embedded COv5 `.hsaco` (`gemm_fp16_f16`) | `1.737 ms` | **1,236.3 GFLOPS (`1.24 TFLOPS`)** |
-| **AMD HIP `BFloat16` (`BF16 -> BF16`)** | Embedded COv5 `.hsaco` (`gemm_bf16_bf16`) | `1.678 ms` | **1,280.1 GFLOPS (`1.28 TFLOPS`)** |
+### 7.2 Native Mixed-Precision (`Half` / `BFloat16`) GPU GEMM
+
+| Backend & Precision | Kernel Path & Host | `1024 x 1024` | `2048 x 2048` | `4096 x 4096` |
+| :--- | :--- | ---: | ---: | ---: |
+| **Apple Metal 4 `Half` (`FP16 -> FP16`)** | `matmul2d` Neural Accel (`Apple11`, M6 Resident / Host) | `0.245 ms` · **8.75 TFLOPS** (`8.64 TF` host) | `1.019 ms` · **16.87 TFLOPS** (`16.63 TF` host) | `7.108 ms` · **19.34 TFLOPS** (`19.04 TF` res) |
+| **Apple Metal 4 `BFloat16` (`BF16 -> BF16`)** | `matmul2d` Neural Accel (`Apple11`, M6 Resident / Host) | `0.244 ms` · **8.81 TFLOPS** (`8.69 TF` host) | `1.025 ms` · **16.77 TFLOPS** (`16.64 TF` host) | — |
+| **AMD HIP `Half` (`FP16 -> FP16`)** | COv5 `128x128x32` RDNA 3.5 WMMA (890M Linux / Win11) | `0.258 / 0.303 ms` · **8.32 / 7.09 TFLOPS** | `1.836 / 1.870 ms` · **9.36 / 9.18 TFLOPS** | — |
+| **AMD HIP `BFloat16` (`BF16 -> BF16`)** | COv5 `128x128x32` RDNA 3.5 WMMA (890M Linux / Win11) | `0.263 / 0.273 ms` · **8.17 / 7.87 TFLOPS** | `1.829 / 1.808 ms` · **9.40 / 9.50 TFLOPS** | — |
+| **CUDA `Half` (`FP16 -> FP16`)** | Embedded `sm_75` Tensor Core PTX (RTX 4060 Win11) | `0.417 ms` · **5.15 TFLOPS** (`5,153.4 GF`) | — | — |
+| **CUDA `BFloat16` (`BF16 -> BF16`)** | Embedded `sm_80` Tensor Core PTX (RTX 4060 Win11) | `0.460 ms` · **4.67 TFLOPS** (`4,667.8 GF`) | — | — |
 
 ### 7.3 Fused FlashAttention-Style Scaled Dot-Product Attention & Gradient Checkpointing
 
 | Workload | Scope / Target | Measured Result | Notes |
 | :--- | :--- | ---: | :--- |
-| **FlashAttention Forward (`[2, 8, 512, 64]`, causal)** | CUDA Resident (`DeviceResidentTensor`) | **3.110 ms** | Online softmax PTX (`O(B*H*S)` state) |
-| **FlashAttention Forward (`[2, 8, 512, 64]`, causal)** | CPU SIMD Tiled (`FlashAttentionKernels`) | **3.66 ms** | Zero `O(seqQ * seqK)` matrix allocation |
-| **FlashAttention Forward (`[2, 8, 512, 64]`, causal)** | AMD HIP Resident (`gfx1150` `.hsaco`) | **8.997 ms** | Multi-arch Wave32/Wave64 kernel |
-| **`CheckpointScope` + `AutogradTape.Reset()` (50 steps)** | MLP `64x128 -> 256 -> 16` + `AdamW` | **0.580 ms/step** | `26,601 B/step` recomputed backward alloc; `O(1)` retained activations |
+| **FlashAttention Forward (`[2, 8, 512, 64]`, causal)** | AMD HIP Resident (`gfx1150`, EVO-X1 Linux / Win11) | **0.507 ms / 0.783 ms** | Dual-row `SUBWARP=4` COv5 `.hsaco`, 1-`expf`/lane online softmax |
+| **FlashAttention Forward (`[1, 8, 512, 64]`, non-causal)** | Apple M6 Metal 4 (`Apple11` Zero-Copy 16 KiB UMA) | **0.902 ms (`595.5 GFLOPS`)** | `0.909 ms` (`590.4 GFLOPS`) `DeviceResidentTensor` |
+| **FlashAttention Forward (`[2, 8, 512, 64]`, causal)** | CUDA Resident (`RTX 4060 Laptop`, `DeviceResidentTensor`) | **3.110 ms** | Online softmax PTX (`O(B*H*S)` state) |
+| **FlashAttention Forward (`[2, 8, 512, 64]`, causal)** | CPU SIMD Tiled (`HX 370 AVX-512`, `FlashAttentionKernels`) | **3.66 ms** | Zero `O(seqQ * seqK)` matrix allocation |
+| **`CheckpointScope` + `AutogradTape.Reset()` (50 steps)** | MLP `64x128 -> 256 -> 16` + `AdamW` (`HX 370`) | **0.580 ms/step** | `26,601 B/step` recomputed backward alloc; `O(1)` retained activations |

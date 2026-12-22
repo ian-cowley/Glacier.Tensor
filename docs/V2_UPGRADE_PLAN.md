@@ -109,7 +109,7 @@ Auditing `src/Glacier.Tensor/`, `tests/Glacier.Tensor.Tests/`, `benchmarks/Glaci
   - Add `AttentionScratchA` / `AttentionScratchB` (sized `[seqLen, headDim]` / `[seqLen * nHeadsQ]`) to `AutogradScratchWorkspace`.
   - Add zero-alloc `RentScratchTensor(in Shape8 shape, bool clear = false)` / `ReturnScratchTensor(Tensor<float> tensor)` wrapper pooling on `AutogradScratchWorkspace` and `AutogradScratchArena` so repeated training steps reuse `Tensor<float>` + `NativeMemoryBlock<float>` instances without per-step GC pressure.
   - Add `AutogradScratchWorkspace.GetOrCreateGpuPool<T>(IGpuEngine engine)` backed by `Glacier.Gpu v2.0.0` `GpuBufferPool<T>` for device-resident scratch buffers.
-  - Ensure `AutogradTape.Reset()` retains `_scratchArena` slabs across training steps (eliminating slab re-acquisition churn in steady-state loops).
+  - Verify `AutogradTape.Reset()` retains `_scratchArena` slabs across training steps (eliminating slab re-acquisition churn in steady-state loops).
 
 ---
 
