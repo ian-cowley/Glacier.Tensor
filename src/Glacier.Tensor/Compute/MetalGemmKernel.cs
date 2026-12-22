@@ -9,6 +9,8 @@ using System;
 using System.Collections.Generic;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
+using System.Runtime.Versioning;
+using System.Text;
 using System.Threading;
 using Glacier.Gpu.Common;
 using Glacier.Gpu.Drivers;
@@ -17,22 +19,122 @@ using Glacier.Tensor.Core;
 
 /// <summary>
 /// Bare-metal Apple Silicon Metal 3/4 compute kernels leveraging zero-copy <c>MTLStorageModeShared</c>
-/// unified memory for FP32, FP16 (<see cref="Half"/>), and BF16 (<see cref="BFloat16"/>)
-/// <c>simdgroup_matrix</c> GEMM as well as FlashAttention-style tiled scaled dot-product attention
-/// with GQA, causal masking, and log-sum-exp output.
+/// unified memory (including 16 KiB page-aligned <c>newBufferWithBytesNoCopy:</c> host tensor binding)
+/// for FP32, FP16 (<see cref="Half"/>), and BF16 (<see cref="BFloat16"/>) <c>simdgroup_matrix</c> and
+/// Metal 4 <c>mpp::tensor_ops::matmul2d</c> GEMM, plus FlashAttention-style tiled scaled dot-product
+/// attention with GQA, causal masking, and log-sum-exp output.
 /// </summary>
-internal static unsafe class MetalGemmKernel
+internal static unsafe partial class MetalGemmKernel
 {
+    private const string LibObjc = "/usr/lib/libobjc.A.dylib";
+    private const nuint ApplePageBytes = NativeMemoryBlock<byte>.AppleVmPageAlignment; // 16,384 B
+    private const nuint ApplePageMask = ApplePageBytes - 1;
+    private const nuint MtlLanguageVersion4_1 = (4u << 16) + 1u;
+    private const nuint MtlLanguageVersion4_0 = 4u << 16;
+
     private const int MaxGpuHeadDim = 256;
     private const int MaxScratchSlots = 4;
     private const long MaxPooledSlotBytes = 16L * 1024 * 1024;
     private const long MaxTotalPooledBytes = 48L * 1024 * 1024;
 
-    // All kernels respect Apple Silicon's 32,768-byte threadgroup memory ceiling:
-    // - gemm_fp32 / gemm_bf16_* : (64*20 + 16*68 + 4*64)*4 = 10,496 B
-    // - gemm_fp16_*             : (64*36 + 32*68)*2 + (4*64)*4 = 9,984 B
+    // =========================================================================
+    // Objective-C Runtime Trampolines (AAPCS64 typed non-variadic, NO SuppressGCTransition)
+    // =========================================================================
+
+    [SupportedOSPlatform("macos")]
+    [SupportedOSPlatform("ios")]
+    [LibraryImport(LibObjc, EntryPoint = "objc_getClass", StringMarshalling = StringMarshalling.Utf8)]
+    [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
+    private static partial IntPtr ObjcGetClassNative(string className);
+
+    [SupportedOSPlatform("macos")]
+    [SupportedOSPlatform("ios")]
+    [LibraryImport(LibObjc, EntryPoint = "sel_registerName", StringMarshalling = StringMarshalling.Utf8)]
+    [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
+    private static partial IntPtr SelRegisterNameNative(string selectorName);
+
+    [SupportedOSPlatform("macos")]
+    [SupportedOSPlatform("ios")]
+    [LibraryImport(LibObjc, EntryPoint = "objc_release")]
+    [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
+    private static partial void ObjcReleaseNative(IntPtr obj);
+
+    [SupportedOSPlatform("macos")]
+    [SupportedOSPlatform("ios")]
+    [LibraryImport(LibObjc, EntryPoint = "objc_autoreleasePoolPush")]
+    [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
+    private static partial IntPtr AutoreleasePoolPushNative();
+
+    [SupportedOSPlatform("macos")]
+    [SupportedOSPlatform("ios")]
+    [LibraryImport(LibObjc, EntryPoint = "objc_autoreleasePoolPop")]
+    [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
+    private static partial void AutoreleasePoolPopNative(IntPtr pool);
+
+    [SupportedOSPlatform("macos")]
+    [SupportedOSPlatform("ios")]
+    [LibraryImport(LibObjc, EntryPoint = "objc_msgSend")]
+    [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
+    private static partial IntPtr MsgSend_IntPtr(IntPtr receiver, IntPtr selector);
+
+    [SupportedOSPlatform("macos")]
+    [SupportedOSPlatform("ios")]
+    [LibraryImport(LibObjc, EntryPoint = "objc_msgSend")]
+    [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
+    private static partial IntPtr MsgSend_IntPtr_IntPtr(IntPtr receiver, IntPtr selector, IntPtr arg1);
+
+    [SupportedOSPlatform("macos")]
+    [SupportedOSPlatform("ios")]
+    [LibraryImport(LibObjc, EntryPoint = "objc_msgSend")]
+    [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
+    private static partial void MsgSend_Void_NUInt(IntPtr receiver, IntPtr selector, nuint arg1);
+
+    [SupportedOSPlatform("macos")]
+    [SupportedOSPlatform("ios")]
+    [LibraryImport(LibObjc, EntryPoint = "objc_msgSend")]
+    [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
+    private static partial IntPtr MsgSend_NewBufferNoCopy(
+        IntPtr receiver,
+        IntPtr selector,
+        IntPtr pointer,
+        nuint length,
+        nuint options,
+        IntPtr deallocator);
+
+    [SupportedOSPlatform("macos")]
+    [SupportedOSPlatform("ios")]
+    [LibraryImport(LibObjc, EntryPoint = "objc_msgSend")]
+    [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
+    private static partial IntPtr MsgSend_NewLibraryWithOptions(
+        IntPtr receiver,
+        IntPtr selector,
+        IntPtr nsSource,
+        IntPtr compileOptions,
+        ref IntPtr nsError);
+
+    [SupportedOSPlatform("macos")]
+    [SupportedOSPlatform("ios")]
+    private static class AppleExtraSelectors
+    {
+        public static readonly IntPtr NewBufferWithBytesNoCopy =
+            SelRegisterNameNative("newBufferWithBytesNoCopy:length:options:deallocator:");
+        public static readonly IntPtr NewLibraryWithSourceOptionsError =
+            SelRegisterNameNative("newLibraryWithSource:options:error:");
+        public static readonly IntPtr Alloc = SelRegisterNameNative("alloc");
+        public static readonly IntPtr Init = SelRegisterNameNative("init");
+        public static readonly IntPtr SetLanguageVersion = SelRegisterNameNative("setLanguageVersion:");
+        public static readonly IntPtr StringWithUtf8String = SelRegisterNameNative("stringWithUTF8String:");
+        public static readonly IntPtr NsStringClass = ObjcGetClassNative("NSString");
+        public static readonly IntPtr MtlCompileOptionsClass = ObjcGetClassNative("MTLCompileOptions");
+    }
+
+    // =========================================================================
+    // Tier 1: Universal M1–M6 MSL 3.0 simdgroup_matrix Kernels (< 32,768 B TG ceiling)
+    // - gemm_fp32 / gemm_bf16_* : (2*64*12 + 2*8*68 + 4*64)*4 = 11,520 B (< 16 KiB)
+    // - gemm_fp16_*             : (2*64*20 + 2*16*68)*2 + (4*64)*4 = 10,496 B (< 16 KiB)
     // - flash_attention_fwd_f32_sg : (128*20 + 16*132 + 4*8*20)*4 = 21,248 B
     // - flash_attention_fwd_f32    : (8*256 + 8*256 + 4*8)*4 = 16,512 B
+    // =========================================================================
     internal const string MetalTensorKernelSource = """
         #include <metal_stdlib>
         #include <metal_simdgroup>
@@ -41,14 +143,12 @@ internal static unsafe class MetalGemmKernel
 
         constant uint BM = 64u;
         constant uint BN = 64u;
-        constant uint BK = 16u;
-        constant uint BK_HALF = 32u;
-        constant uint BM_F32 = 32u;
-        constant uint BN_F32 = 32u;
-        constant uint SA_STRIDE_F32 = 20u;
-        constant uint SB_STRIDE_F32 = 36u;
-        constant uint SA_STRIDE_F16 = 36u;
-        constant uint SB_STRIDE_F16 = 68u;
+        constant uint BK_DB8 = 8u;
+        constant uint BK_DB16 = 16u;
+        constant uint SA_STRIDE_DB8 = 12u;
+        constant uint SB_STRIDE_DB8 = 68u;
+        constant uint SA_STRIDE_F16_DB16 = 20u;
+        constant uint SB_STRIDE_F16_DB16 = 68u;
 
         struct GemmParams {
             uint M;
@@ -77,6 +177,15 @@ internal static unsafe class MetalGemmKernel
             uint maskDim3;
         };
 
+        // Bijective 2D threadgroup swizzling across 4-row strips to maximize SLC/L2 reuse of B.
+        inline uint2 swizzle_tg(uint2 tgid, uint gridX, uint gridY, uint swizzleM) {
+            uint groupIdx = tgid.y / swizzleM;
+            uint firstM = groupIdx * swizzleM;
+            uint groupSizeM = min(swizzleM, gridY - firstM);
+            uint linearStrip = (tgid.y - firstM) * gridX + tgid.x;
+            return uint2(linearStrip / groupSizeM, firstM + (linearStrip % groupSizeM));
+        }
+
         inline float bf16_to_f32(ushort bits) {
             return as_type<float>(uint(bits) << 16);
         }
@@ -88,14 +197,6 @@ internal static unsafe class MetalGemmKernel
             }
             uint roundingBias = 0x00007FFFu + ((bits >> 16) & 1u);
             return ushort((bits + roundingBias) >> 16);
-        }
-
-        inline float fp16_bits_to_f32(ushort bits) {
-            return float(as_type<half>(bits));
-        }
-
-        inline ushort f32_to_fp16_bits(float value) {
-            return as_type<ushort>(half(value));
         }
 
         inline float read_attn_mask(
@@ -122,7 +223,9 @@ internal static unsafe class MetalGemmKernel
             return 0.0f;
         }
 
-        // 32x32 tiled simdgroup_matrix<float, 8, 8> FP32 GEMM (128 threads = 4 simdgroups, acc[2][2], 5,888 B TG).
+        // 64x64 zero-spill streamed simdgroup_matrix<float, 8, 8> FP32 GEMM (128 threads = 4 simdgroups, 11,520 B TG).
+        // Interior NN tiles use zero-barrier streamed direct-device simdgroup_load; boundary/transposed tiles use
+        // double-buffered 1-barrier/K-step staging.
         kernel void gemm_fp32(
             device const float* A [[buffer(0)]],
             device const float* B [[buffer(1)]],
@@ -130,130 +233,20 @@ internal static unsafe class MetalGemmKernel
             constant GemmParams& params [[buffer(3)]],
             uint tidLinear [[thread_index_in_threadgroup]],
             uint simdId [[simdgroup_index_in_threadgroup]],
-            uint2 tgid [[threadgroup_position_in_grid]])
+            uint2 rawTgid [[threadgroup_position_in_grid]],
+            uint2 numTg [[threadgroups_per_grid]])
         {
-            threadgroup float sA[BM_F32 * SA_STRIDE_F32];
-            threadgroup float sB[BK * SB_STRIDE_F32];
+            threadgroup float sA[2][BM * SA_STRIDE_DB8];
+            threadgroup float sB[2][BK_DB8 * SB_STRIDE_DB8];
             threadgroup float sOut[4u * 64u];
 
-            uint blockRow = tgid.y * BM_F32;
-            uint blockCol = tgid.x * BN_F32;
-            uint sgRow = (simdId >> 1) * 16u;
-            uint sgCol = (simdId & 1u) * 16u;
-
-            simdgroup_matrix<float, 8, 8> acc[2][2];
-            for (uint ti = 0; ti < 2u; ++ti)
-                for (uint tj = 0; tj < 2u; ++tj)
-                    acc[ti][tj] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
-
-            bool fastAB = (params.transA == 0u) && (params.transB == 0u) &&
-                          (blockRow + BM_F32 <= params.M) && (blockCol + BN_F32 <= params.N) &&
-                          ((params.K & 3u) == 0u) && ((params.N & 3u) == 0u);
-
-            for (uint kBase = 0; kBase < params.K; kBase += BK) {
-                if (fastAB && kBase + BK <= params.K) {
-                    // Single unlooped float4 load per thread: 128 * 4 = 512 = 32*16 = 16*32.
-                    uint rA = tidLinear >> 2;
-                    uint cA = (tidLinear & 3u) << 2;
-                    float4 va = *(device const float4*)(A + ulong(blockRow + rA) * params.K + kBase + cA);
-                    threadgroup float* da = sA + rA * SA_STRIDE_F32 + cA;
-                    da[0] = va.x; da[1] = va.y; da[2] = va.z; da[3] = va.w;
-
-                    uint rB = tidLinear >> 3;
-                    uint cB = (tidLinear & 7u) << 2;
-                    float4 vb = *(device const float4*)(B + ulong(kBase + rB) * params.N + blockCol + cB);
-                    threadgroup float* db = sB + rB * SB_STRIDE_F32 + cB;
-                    db[0] = vb.x; db[1] = vb.y; db[2] = vb.z; db[3] = vb.w;
-                } else {
-                    for (uint idx = tidLinear; idx < BM_F32 * BK; idx += 128u) {
-                        uint rA = idx >> 4;
-                        uint cA = idx & 15u;
-                        uint gRowA = blockRow + rA;
-                        uint gColA = kBase + cA;
-                        float valA = 0.0f;
-                        if (gRowA < params.M && gColA < params.K) {
-                            ulong offsetA = (params.transA == 0u)
-                                ? (ulong(gRowA) * params.K + gColA)
-                                : (ulong(gColA) * params.M + gRowA);
-                            valA = A[offsetA];
-                        }
-                        sA[rA * SA_STRIDE_F32 + cA] = valA;
-                    }
-                    for (uint idx = tidLinear; idx < BK * BN_F32; idx += 128u) {
-                        uint rB = idx >> 5;
-                        uint cB = idx & 31u;
-                        uint gRowB = kBase + rB;
-                        uint gColB = blockCol + cB;
-                        float valB = 0.0f;
-                        if (gRowB < params.K && gColB < params.N) {
-                            ulong offsetB = (params.transB == 0u)
-                                ? (ulong(gRowB) * params.N + gColB)
-                                : (ulong(gColB) * params.K + gRowB);
-                            valB = B[offsetB];
-                        }
-                        sB[rB * SB_STRIDE_F32 + cB] = valB;
-                    }
-                }
-
-                threadgroup_barrier(mem_flags::mem_threadgroup);
-
-                for (uint kk = 0; kk < BK; kk += 8u) {
-                    simdgroup_matrix<float, 8, 8> fragA[2];
-                    simdgroup_matrix<float, 8, 8> fragB[2];
-                    for (uint ti = 0; ti < 2u; ++ti)
-                        simdgroup_load(fragA[ti], &sA[(sgRow + ti * 8u) * SA_STRIDE_F32 + kk], SA_STRIDE_F32);
-                    for (uint tj = 0; tj < 2u; ++tj)
-                        simdgroup_load(fragB[tj], &sB[kk * SB_STRIDE_F32 + sgCol + tj * 8u], SB_STRIDE_F32);
-                    for (uint ti = 0; ti < 2u; ++ti)
-                        for (uint tj = 0; tj < 2u; ++tj)
-                            simdgroup_multiply_accumulate(acc[ti][tj], fragA[ti], fragB[tj], acc[ti][tj]);
-                }
-
-                threadgroup_barrier(mem_flags::mem_threadgroup);
-            }
-
-            if (blockRow + BM_F32 <= params.M && blockCol + BN_F32 <= params.N) {
-                for (uint ti = 0; ti < 2u; ++ti)
-                    for (uint tj = 0; tj < 2u; ++tj)
-                        simdgroup_store(acc[ti][tj], &C[ulong(blockRow + sgRow + ti * 8u) * params.N + blockCol + sgCol + tj * 8u], params.N);
-            } else {
-                threadgroup float* sgOut = &sOut[simdId * 64u];
-                uint lane = tidLinear & 31u;
-                for (uint ti = 0; ti < 2u; ++ti) {
-                    for (uint tj = 0; tj < 2u; ++tj) {
-                        simdgroup_store(acc[ti][tj], sgOut, 8u);
-                        simdgroup_barrier(mem_flags::mem_threadgroup);
-                        uint baseR = blockRow + sgRow + ti * 8u;
-                        uint baseC = blockCol + sgCol + tj * 8u;
-                        for (uint e = lane; e < 64u; e += 32u) {
-                            uint cr = baseR + (e >> 3);
-                            uint cc = baseC + (e & 7u);
-                            if (cr < params.M && cc < params.N) {
-                                C[ulong(cr) * params.N + cc] = sgOut[e];
-                            }
-                        }
-                        simdgroup_barrier(mem_flags::mem_threadgroup);
-                    }
-                }
-            }
-        }
-
-        // 64x64 tiled simdgroup_matrix<half, 8, 8> -> FP32 accumulate -> FP16 output GEMM (BK=32).
-        kernel void gemm_fp16_f16(
-            device const ushort* A [[buffer(0)]],
-            device const ushort* B [[buffer(1)]],
-            device ushort* C [[buffer(2)]],
-            constant GemmParams& params [[buffer(3)]],
-            uint tidLinear [[thread_index_in_threadgroup]],
-            uint simdId [[simdgroup_index_in_threadgroup]],
-            uint2 tgid [[threadgroup_position_in_grid]])
-        {
-            threadgroup half sA[BM * SA_STRIDE_F16];
-            threadgroup half sB[BK_HALF * SB_STRIDE_F16];
-            threadgroup float sOut[4u * 64u];
-
+            uint2 tgid = swizzle_tg(rawTgid, numTg.x, numTg.y, 4u);
             uint blockRow = tgid.y * BM;
             uint blockCol = tgid.x * BN;
+            if (blockRow >= params.M || blockCol >= params.N) {
+                return;
+            }
+
             uint sgRow = (simdId >> 1) * 32u;
             uint sgCol = (simdId & 1u) * 32u;
 
@@ -262,206 +255,113 @@ internal static unsafe class MetalGemmKernel
                 for (uint tj = 0; tj < 4u; ++tj)
                     acc[ti][tj] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
 
-            bool fastAB = (params.transA == 0u) && (params.transB == 0u) &&
-                          (blockRow + BM <= params.M) && (blockCol + BN <= params.N) &&
-                          ((params.K & 3u) == 0u) && ((params.N & 3u) == 0u);
-
-            device const half* Ah = (device const half*)A;
-            device const half* Bh = (device const half*)B;
-            device half* Ch = (device half*)C;
-
-            for (uint kBase = 0; kBase < params.K; kBase += BK_HALF) {
-                if (fastAB && kBase + BK_HALF <= params.K) {
-                    // 128 threads * 4 half4s = 2048 elements = 64*32
-                    for (uint i = 0; i < 4u; ++i) {
-                        uint vIdx = tidLinear + i * 128u;
-                        uint rA = vIdx >> 3;
-                        uint cA = (vIdx & 7u) << 2;
-                        half4 va = *(device const half4*)(Ah + ulong(blockRow + rA) * params.K + kBase + cA);
-                        threadgroup half* da = sA + rA * SA_STRIDE_F16 + cA;
-                        da[0] = va.x; da[1] = va.y; da[2] = va.z; da[3] = va.w;
-
-                        uint rB = vIdx >> 4;
-                        uint cB = (vIdx & 15u) << 2;
-                        half4 vb = *(device const half4*)(Bh + ulong(kBase + rB) * params.N + blockCol + cB);
-                        threadgroup half* db = sB + rB * SB_STRIDE_F16 + cB;
-                        db[0] = vb.x; db[1] = vb.y; db[2] = vb.z; db[3] = vb.w;
-                    }
-                } else {
-                    for (uint idx = tidLinear; idx < BM * BK_HALF; idx += 128u) {
-                        uint rA = idx >> 5;
-                        uint cA = idx & 31u;
-                        uint gRowA = blockRow + rA;
-                        uint gColA = kBase + cA;
-                        half valA = half(0.0h);
-                        if (gRowA < params.M && gColA < params.K) {
-                            ulong offsetA = (params.transA == 0u)
-                                ? (ulong(gRowA) * params.K + gColA)
-                                : (ulong(gColA) * params.M + gRowA);
-                            valA = Ah[offsetA];
-                        }
-                        sA[rA * SA_STRIDE_F16 + cA] = valA;
-                    }
-                    for (uint idx = tidLinear; idx < BK_HALF * BN; idx += 128u) {
-                        uint rB = idx >> 6;
-                        uint cB = idx & 63u;
-                        uint gRowB = kBase + rB;
-                        uint gColB = blockCol + cB;
-                        half valB = half(0.0h);
-                        if (gRowB < params.K && gColB < params.N) {
-                            ulong offsetB = (params.transB == 0u)
-                                ? (ulong(gRowB) * params.N + gColB)
-                                : (ulong(gColB) * params.K + gRowB);
-                            valB = Bh[offsetB];
-                        }
-                        sB[rB * SB_STRIDE_F16 + cB] = valB;
-                    }
-                }
-
-                threadgroup_barrier(mem_flags::mem_threadgroup);
-
-                for (uint kk = 0; kk < BK_HALF; kk += 8u) {
-                    simdgroup_matrix<half, 8, 8> fragA[4];
-                    simdgroup_matrix<half, 8, 8> fragB[4];
-                    for (uint ti = 0; ti < 4u; ++ti)
-                        simdgroup_load(fragA[ti], &sA[(sgRow + ti * 8u) * SA_STRIDE_F16 + kk], SA_STRIDE_F16);
-                    for (uint tj = 0; tj < 4u; ++tj)
-                        simdgroup_load(fragB[tj], &sB[kk * SB_STRIDE_F16 + sgCol + tj * 8u], SB_STRIDE_F16);
-                    for (uint ti = 0; ti < 4u; ++ti)
-                        for (uint tj = 0; tj < 4u; ++tj)
-                            simdgroup_multiply_accumulate(acc[ti][tj], fragA[ti], fragB[tj], acc[ti][tj]);
-                }
-
-                threadgroup_barrier(mem_flags::mem_threadgroup);
-            }
-
-            threadgroup float* sgOut = &sOut[simdId * 64u];
-            uint lane = tidLinear & 31u;
             bool fullTile = (blockRow + BM <= params.M) && (blockCol + BN <= params.N);
+            bool fastDirect = (params.transA == 0u) && (params.transB == 0u) && fullTile && ((params.K & 7u) == 0u);
 
-            for (uint ti = 0; ti < 4u; ++ti) {
-                for (uint tj = 0; tj < 4u; ++tj) {
-                    simdgroup_store(acc[ti][tj], sgOut, 8u);
-                    simdgroup_barrier(mem_flags::mem_threadgroup);
-                    uint baseR = blockRow + sgRow + ti * 8u;
-                    uint baseC = blockCol + sgCol + tj * 8u;
-                    if (fullTile && ((params.N & 3u) == 0u)) {
-                        if (lane < 16u) {
-                            uint e = lane * 4u;
-                            uint cr = baseR + (e >> 3);
-                            uint cc = baseC + (e & 7u);
-                            *(device half4*)(Ch + ulong(cr) * params.N + cc) = half4(half(sgOut[e]), half(sgOut[e + 1u]), half(sgOut[e + 2u]), half(sgOut[e + 3u]));
-                        }
-                    } else {
-                        for (uint e = lane; e < 64u; e += 32u) {
-                            uint cr = baseR + (e >> 3);
-                            uint cc = baseC + (e & 7u);
-                            if (cr < params.M && cc < params.N) {
-                                Ch[ulong(cr) * params.N + cc] = half(sgOut[e]);
+            if (fastDirect) {
+                device const float* aPtr = A + ulong(blockRow + sgRow) * params.K;
+                device const float* bPtr = B + (blockCol + sgCol);
+                for (uint kk = 0; kk < params.K; kk += 8u) {
+                    simdgroup_matrix<float, 8, 8> fA0, fA1, fB;
+                    simdgroup_load(fA0, aPtr + kk, params.K);
+                    simdgroup_load(fA1, aPtr + ulong(8u) * params.K + kk, params.K);
+                    for (uint tj = 0; tj < 4u; ++tj) {
+                        simdgroup_load(fB, bPtr + ulong(kk) * params.N + tj * 8u, params.N);
+                        simdgroup_multiply_accumulate(acc[0][tj], fA0, fB, acc[0][tj]);
+                        simdgroup_multiply_accumulate(acc[1][tj], fA1, fB, acc[1][tj]);
+                    }
+                    simdgroup_load(fA0, aPtr + ulong(16u) * params.K + kk, params.K);
+                    simdgroup_load(fA1, aPtr + ulong(24u) * params.K + kk, params.K);
+                    for (uint tj = 0; tj < 4u; ++tj) {
+                        simdgroup_load(fB, bPtr + ulong(kk) * params.N + tj * 8u, params.N);
+                        simdgroup_multiply_accumulate(acc[2][tj], fA0, fB, acc[2][tj]);
+                        simdgroup_multiply_accumulate(acc[3][tj], fA1, fB, acc[3][tj]);
+                    }
+                }
+            } else {
+                uint kTiles = (params.K + BK_DB8 - 1u) / BK_DB8;
+                // Prologue: load tile 0 into buffer 0
+                for (uint idx = tidLinear; idx < BM * BK_DB8; idx += 128u) {
+                    uint rA = idx >> 3;
+                    uint cA = idx & 7u;
+                    uint gRowA = blockRow + rA;
+                    uint gColA = cA;
+                    float valA = 0.0f;
+                    if (gRowA < params.M && gColA < params.K) {
+                        ulong offA = (params.transA == 0u) ? (ulong(gRowA) * params.K + gColA) : (ulong(gColA) * params.M + gRowA);
+                        valA = A[offA];
+                    }
+                    sA[0][rA * SA_STRIDE_DB8 + cA] = valA;
+                }
+                for (uint idx = tidLinear; idx < BK_DB8 * BN; idx += 128u) {
+                    uint rB = idx >> 6;
+                    uint cB = idx & 63u;
+                    uint gRowB = rB;
+                    uint gColB = blockCol + cB;
+                    float valB = 0.0f;
+                    if (gRowB < params.K && gColB < params.N) {
+                        ulong offB = (params.transB == 0u) ? (ulong(gRowB) * params.N + gColB) : (ulong(gColB) * params.K + gRowB);
+                        valB = B[offB];
+                    }
+                    sB[0][rB * SB_STRIDE_DB8 + cB] = valB;
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+
+                uint buf = 0u;
+                for (uint kt = 0u; kt < kTiles; ++kt) {
+                    uint nxt = 1u - buf;
+                    if (kt + 1u < kTiles) {
+                        uint nextK = (kt + 1u) * BK_DB8;
+                        for (uint idx = tidLinear; idx < BM * BK_DB8; idx += 128u) {
+                            uint rA = idx >> 3;
+                            uint cA = idx & 7u;
+                            uint gRowA = blockRow + rA;
+                            uint gColA = nextK + cA;
+                            float valA = 0.0f;
+                            if (gRowA < params.M && gColA < params.K) {
+                                ulong offA = (params.transA == 0u) ? (ulong(gRowA) * params.K + gColA) : (ulong(gColA) * params.M + gRowA);
+                                valA = A[offA];
                             }
+                            sA[nxt][rA * SA_STRIDE_DB8 + cA] = valA;
+                        }
+                        for (uint idx = tidLinear; idx < BK_DB8 * BN; idx += 128u) {
+                            uint rB = idx >> 6;
+                            uint cB = idx & 63u;
+                            uint gRowB = nextK + rB;
+                            uint gColB = blockCol + cB;
+                            float valB = 0.0f;
+                            if (gRowB < params.K && gColB < params.N) {
+                                ulong offB = (params.transB == 0u) ? (ulong(gRowB) * params.N + gColB) : (ulong(gColB) * params.K + gRowB);
+                                valB = B[offB];
+                            }
+                            sB[nxt][rB * SB_STRIDE_DB8 + cB] = valB;
                         }
                     }
-                    simdgroup_barrier(mem_flags::mem_threadgroup);
+
+                    simdgroup_matrix<float, 8, 8> fA0, fA1, fB;
+                    simdgroup_load(fA0, &sA[buf][(sgRow + 0u) * SA_STRIDE_DB8], SA_STRIDE_DB8);
+                    simdgroup_load(fA1, &sA[buf][(sgRow + 8u) * SA_STRIDE_DB8], SA_STRIDE_DB8);
+                    for (uint tj = 0; tj < 4u; ++tj) {
+                        simdgroup_load(fB, &sB[buf][sgCol + tj * 8u], SB_STRIDE_DB8);
+                        simdgroup_multiply_accumulate(acc[0][tj], fA0, fB, acc[0][tj]);
+                        simdgroup_multiply_accumulate(acc[1][tj], fA1, fB, acc[1][tj]);
+                    }
+                    simdgroup_load(fA0, &sA[buf][(sgRow + 16u) * SA_STRIDE_DB8], SA_STRIDE_DB8);
+                    simdgroup_load(fA1, &sA[buf][(sgRow + 24u) * SA_STRIDE_DB8], SA_STRIDE_DB8);
+                    for (uint tj = 0; tj < 4u; ++tj) {
+                        simdgroup_load(fB, &sB[buf][sgCol + tj * 8u], SB_STRIDE_DB8);
+                        simdgroup_multiply_accumulate(acc[2][tj], fA0, fB, acc[2][tj]);
+                        simdgroup_multiply_accumulate(acc[3][tj], fA1, fB, acc[3][tj]);
+                    }
+
+                    if (kt + 1u < kTiles) {
+                        threadgroup_barrier(mem_flags::mem_threadgroup);
+                    }
+                    buf = nxt;
                 }
             }
-        }
 
-        // 64x64 tiled simdgroup_matrix<half, 8, 8> -> FP32 accumulate -> FP32 output GEMM (BK=32).
-        kernel void gemm_fp16_f32(
-            device const ushort* A [[buffer(0)]],
-            device const ushort* B [[buffer(1)]],
-            device float* C [[buffer(2)]],
-            constant GemmParams& params [[buffer(3)]],
-            uint tidLinear [[thread_index_in_threadgroup]],
-            uint simdId [[simdgroup_index_in_threadgroup]],
-            uint2 tgid [[threadgroup_position_in_grid]])
-        {
-            threadgroup half sA[BM * SA_STRIDE_F16];
-            threadgroup half sB[BK_HALF * SB_STRIDE_F16];
-            threadgroup float sOut[4u * 64u];
-
-            uint blockRow = tgid.y * BM;
-            uint blockCol = tgid.x * BN;
-            uint sgRow = (simdId >> 1) * 32u;
-            uint sgCol = (simdId & 1u) * 32u;
-
-            simdgroup_matrix<float, 8, 8> acc[4][4];
-            for (uint ti = 0; ti < 4u; ++ti)
-                for (uint tj = 0; tj < 4u; ++tj)
-                    acc[ti][tj] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
-
-            bool fastAB = (params.transA == 0u) && (params.transB == 0u) &&
-                          (blockRow + BM <= params.M) && (blockCol + BN <= params.N) &&
-                          ((params.K & 3u) == 0u) && ((params.N & 3u) == 0u);
-
-            device const half* Ah = (device const half*)A;
-            device const half* Bh = (device const half*)B;
-
-            for (uint kBase = 0; kBase < params.K; kBase += BK_HALF) {
-                if (fastAB && kBase + BK_HALF <= params.K) {
-                    for (uint i = 0; i < 4u; ++i) {
-                        uint vIdx = tidLinear + i * 128u;
-                        uint rA = vIdx >> 3;
-                        uint cA = (vIdx & 7u) << 2;
-                        half4 va = *(device const half4*)(Ah + ulong(blockRow + rA) * params.K + kBase + cA);
-                        threadgroup half* da = sA + rA * SA_STRIDE_F16 + cA;
-                        da[0] = va.x; da[1] = va.y; da[2] = va.z; da[3] = va.w;
-
-                        uint rB = vIdx >> 4;
-                        uint cB = (vIdx & 15u) << 2;
-                        half4 vb = *(device const half4*)(Bh + ulong(kBase + rB) * params.N + blockCol + cB);
-                        threadgroup half* db = sB + rB * SB_STRIDE_F16 + cB;
-                        db[0] = vb.x; db[1] = vb.y; db[2] = vb.z; db[3] = vb.w;
-                    }
-                } else {
-                    for (uint idx = tidLinear; idx < BM * BK_HALF; idx += 128u) {
-                        uint rA = idx >> 5;
-                        uint cA = idx & 31u;
-                        uint gRowA = blockRow + rA;
-                        uint gColA = kBase + cA;
-                        half valA = half(0.0h);
-                        if (gRowA < params.M && gColA < params.K) {
-                            ulong offsetA = (params.transA == 0u)
-                                ? (ulong(gRowA) * params.K + gColA)
-                                : (ulong(gColA) * params.M + gRowA);
-                            valA = Ah[offsetA];
-                        }
-                        sA[rA * SA_STRIDE_F16 + cA] = valA;
-                    }
-                    for (uint idx = tidLinear; idx < BK_HALF * BN; idx += 128u) {
-                        uint rB = idx >> 6;
-                        uint cB = idx & 63u;
-                        uint gRowB = kBase + rB;
-                        uint gColB = blockCol + cB;
-                        half valB = half(0.0h);
-                        if (gRowB < params.K && gColB < params.N) {
-                            ulong offsetB = (params.transB == 0u)
-                                ? (ulong(gRowB) * params.N + gColB)
-                                : (ulong(gColB) * params.K + gRowB);
-                            valB = Bh[offsetB];
-                        }
-                        sB[rB * SB_STRIDE_F16 + cB] = valB;
-                    }
-                }
-
-                threadgroup_barrier(mem_flags::mem_threadgroup);
-
-                for (uint kk = 0; kk < BK_HALF; kk += 8u) {
-                    simdgroup_matrix<half, 8, 8> fragA[4];
-                    simdgroup_matrix<half, 8, 8> fragB[4];
-                    for (uint ti = 0; ti < 4u; ++ti)
-                        simdgroup_load(fragA[ti], &sA[(sgRow + ti * 8u) * SA_STRIDE_F16 + kk], SA_STRIDE_F16);
-                    for (uint tj = 0; tj < 4u; ++tj)
-                        simdgroup_load(fragB[tj], &sB[kk * SB_STRIDE_F16 + sgCol + tj * 8u], SB_STRIDE_F16);
-                    for (uint ti = 0; ti < 4u; ++ti)
-                        for (uint tj = 0; tj < 4u; ++tj)
-                            simdgroup_multiply_accumulate(acc[ti][tj], fragA[ti], fragB[tj], acc[ti][tj]);
-                }
-
-                threadgroup_barrier(mem_flags::mem_threadgroup);
-            }
-
-            if (blockRow + BM <= params.M && blockCol + BN <= params.N) {
+            if (fullTile) {
                 for (uint ti = 0; ti < 4u; ++ti)
                     for (uint tj = 0; tj < 4u; ++tj)
                         simdgroup_store(acc[ti][tj], &C[ulong(blockRow + sgRow + ti * 8u) * params.N + blockCol + sgCol + tj * 8u], params.N);
@@ -487,7 +387,347 @@ internal static unsafe class MetalGemmKernel
             }
         }
 
-        // 32x32 tiled simdgroup_matrix<float, 8, 8> BF16 -> BF16 GEMM (portable IEEE ushort decode).
+        // 64x64 zero-spill streamed simdgroup_matrix<half, 8, 8> -> FP32 acc -> FP16 output GEMM (10,496 B TG).
+        // Eliminates the legacy 32-barrier epilogue on interior tiles via in-register thread_elements() conversion.
+        kernel void gemm_fp16_f16(
+            device const ushort* A [[buffer(0)]],
+            device const ushort* B [[buffer(1)]],
+            device ushort* C [[buffer(2)]],
+            constant GemmParams& params [[buffer(3)]],
+            uint tidLinear [[thread_index_in_threadgroup]],
+            uint simdId [[simdgroup_index_in_threadgroup]],
+            uint2 rawTgid [[threadgroup_position_in_grid]],
+            uint2 numTg [[threadgroups_per_grid]])
+        {
+            threadgroup half sA[2][BM * SA_STRIDE_F16_DB16];
+            threadgroup half sB[2][BK_DB16 * SB_STRIDE_F16_DB16];
+            threadgroup float sOut[4u * 64u];
+
+            uint2 tgid = swizzle_tg(rawTgid, numTg.x, numTg.y, 4u);
+            uint blockRow = tgid.y * BM;
+            uint blockCol = tgid.x * BN;
+            if (blockRow >= params.M || blockCol >= params.N) {
+                return;
+            }
+
+            uint sgRow = (simdId >> 1) * 32u;
+            uint sgCol = (simdId & 1u) * 32u;
+
+            simdgroup_matrix<float, 8, 8> acc[4][4];
+            for (uint ti = 0; ti < 4u; ++ti)
+                for (uint tj = 0; tj < 4u; ++tj)
+                    acc[ti][tj] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+
+            device const half* Ah = (device const half*)A;
+            device const half* Bh = (device const half*)B;
+            device half* Ch = (device half*)C;
+
+            bool fullTile = (blockRow + BM <= params.M) && (blockCol + BN <= params.N);
+            bool fastDirect = (params.transA == 0u) && (params.transB == 0u) && fullTile && ((params.K & 7u) == 0u);
+
+            if (fastDirect) {
+                device const half* aPtr = Ah + ulong(blockRow + sgRow) * params.K;
+                device const half* bPtr = Bh + (blockCol + sgCol);
+                for (uint kk = 0; kk < params.K; kk += 8u) {
+                    simdgroup_matrix<half, 8, 8> fA0, fA1, fB;
+                    simdgroup_load(fA0, aPtr + kk, params.K);
+                    simdgroup_load(fA1, aPtr + ulong(8u) * params.K + kk, params.K);
+                    for (uint tj = 0; tj < 4u; ++tj) {
+                        simdgroup_load(fB, bPtr + ulong(kk) * params.N + tj * 8u, params.N);
+                        simdgroup_multiply_accumulate(acc[0][tj], fA0, fB, acc[0][tj]);
+                        simdgroup_multiply_accumulate(acc[1][tj], fA1, fB, acc[1][tj]);
+                    }
+                    simdgroup_load(fA0, aPtr + ulong(16u) * params.K + kk, params.K);
+                    simdgroup_load(fA1, aPtr + ulong(24u) * params.K + kk, params.K);
+                    for (uint tj = 0; tj < 4u; ++tj) {
+                        simdgroup_load(fB, bPtr + ulong(kk) * params.N + tj * 8u, params.N);
+                        simdgroup_multiply_accumulate(acc[2][tj], fA0, fB, acc[2][tj]);
+                        simdgroup_multiply_accumulate(acc[3][tj], fA1, fB, acc[3][tj]);
+                    }
+                }
+            } else {
+                uint kTiles = (params.K + BK_DB16 - 1u) / BK_DB16;
+                for (uint idx = tidLinear; idx < BM * BK_DB16; idx += 128u) {
+                    uint rA = idx >> 4;
+                    uint cA = idx & 15u;
+                    uint gRowA = blockRow + rA;
+                    uint gColA = cA;
+                    half valA = half(0.0h);
+                    if (gRowA < params.M && gColA < params.K) {
+                        ulong offA = (params.transA == 0u) ? (ulong(gRowA) * params.K + gColA) : (ulong(gColA) * params.M + gRowA);
+                        valA = Ah[offA];
+                    }
+                    sA[0][rA * SA_STRIDE_F16_DB16 + cA] = valA;
+                }
+                for (uint idx = tidLinear; idx < BK_DB16 * BN; idx += 128u) {
+                    uint rB = idx >> 6;
+                    uint cB = idx & 63u;
+                    uint gRowB = rB;
+                    uint gColB = blockCol + cB;
+                    half valB = half(0.0h);
+                    if (gRowB < params.K && gColB < params.N) {
+                        ulong offB = (params.transB == 0u) ? (ulong(gRowB) * params.N + gColB) : (ulong(gColB) * params.K + gRowB);
+                        valB = Bh[offB];
+                    }
+                    sB[0][rB * SB_STRIDE_F16_DB16 + cB] = valB;
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+
+                uint buf = 0u;
+                for (uint kt = 0u; kt < kTiles; ++kt) {
+                    uint nxt = 1u - buf;
+                    if (kt + 1u < kTiles) {
+                        uint nextK = (kt + 1u) * BK_DB16;
+                        for (uint idx = tidLinear; idx < BM * BK_DB16; idx += 128u) {
+                            uint rA = idx >> 4;
+                            uint cA = idx & 15u;
+                            uint gRowA = blockRow + rA;
+                            uint gColA = nextK + cA;
+                            half valA = half(0.0h);
+                            if (gRowA < params.M && gColA < params.K) {
+                                ulong offA = (params.transA == 0u) ? (ulong(gRowA) * params.K + gColA) : (ulong(gColA) * params.M + gRowA);
+                                valA = Ah[offA];
+                            }
+                            sA[nxt][rA * SA_STRIDE_F16_DB16 + cA] = valA;
+                        }
+                        for (uint idx = tidLinear; idx < BK_DB16 * BN; idx += 128u) {
+                            uint rB = idx >> 6;
+                            uint cB = idx & 63u;
+                            uint gRowB = nextK + rB;
+                            uint gColB = blockCol + cB;
+                            half valB = half(0.0h);
+                            if (gRowB < params.K && gColB < params.N) {
+                                ulong offB = (params.transB == 0u) ? (ulong(gRowB) * params.N + gColB) : (ulong(gColB) * params.K + gRowB);
+                                valB = Bh[offB];
+                            }
+                            sB[nxt][rB * SB_STRIDE_F16_DB16 + cB] = valB;
+                        }
+                    }
+
+                    for (uint kk = 0; kk < BK_DB16; kk += 8u) {
+                        simdgroup_matrix<half, 8, 8> fA0, fA1, fB;
+                        simdgroup_load(fA0, &sA[buf][(sgRow + 0u) * SA_STRIDE_F16_DB16 + kk], SA_STRIDE_F16_DB16);
+                        simdgroup_load(fA1, &sA[buf][(sgRow + 8u) * SA_STRIDE_F16_DB16 + kk], SA_STRIDE_F16_DB16);
+                        for (uint tj = 0; tj < 4u; ++tj) {
+                            simdgroup_load(fB, &sB[buf][kk * SB_STRIDE_F16_DB16 + sgCol + tj * 8u], SB_STRIDE_F16_DB16);
+                            simdgroup_multiply_accumulate(acc[0][tj], fA0, fB, acc[0][tj]);
+                            simdgroup_multiply_accumulate(acc[1][tj], fA1, fB, acc[1][tj]);
+                        }
+                        simdgroup_load(fA0, &sA[buf][(sgRow + 16u) * SA_STRIDE_F16_DB16 + kk], SA_STRIDE_F16_DB16);
+                        simdgroup_load(fA1, &sA[buf][(sgRow + 24u) * SA_STRIDE_F16_DB16 + kk], SA_STRIDE_F16_DB16);
+                        for (uint tj = 0; tj < 4u; ++tj) {
+                            simdgroup_load(fB, &sB[buf][kk * SB_STRIDE_F16_DB16 + sgCol + tj * 8u], SB_STRIDE_F16_DB16);
+                            simdgroup_multiply_accumulate(acc[2][tj], fA0, fB, acc[2][tj]);
+                            simdgroup_multiply_accumulate(acc[3][tj], fA1, fB, acc[3][tj]);
+                        }
+                    }
+
+                    if (kt + 1u < kTiles) {
+                        threadgroup_barrier(mem_flags::mem_threadgroup);
+                    }
+                    buf = nxt;
+                }
+            }
+
+            if (fullTile) {
+                for (uint ti = 0; ti < 4u; ++ti) {
+                    for (uint tj = 0; tj < 4u; ++tj) {
+                        simdgroup_matrix<half, 8, 8> outH;
+                        auto srcElems = acc[ti][tj].thread_elements();
+                        outH.thread_elements()[0] = half(srcElems[0]);
+                        outH.thread_elements()[1] = half(srcElems[1]);
+                        simdgroup_store(outH, &Ch[ulong(blockRow + sgRow + ti * 8u) * params.N + blockCol + sgCol + tj * 8u], params.N);
+                    }
+                }
+            } else {
+                threadgroup float* sgOut = &sOut[simdId * 64u];
+                uint lane = tidLinear & 31u;
+                for (uint ti = 0; ti < 4u; ++ti) {
+                    for (uint tj = 0; tj < 4u; ++tj) {
+                        simdgroup_store(acc[ti][tj], sgOut, 8u);
+                        simdgroup_barrier(mem_flags::mem_threadgroup);
+                        uint baseR = blockRow + sgRow + ti * 8u;
+                        uint baseC = blockCol + sgCol + tj * 8u;
+                        for (uint e = lane; e < 64u; e += 32u) {
+                            uint cr = baseR + (e >> 3);
+                            uint cc = baseC + (e & 7u);
+                            if (cr < params.M && cc < params.N) {
+                                Ch[ulong(cr) * params.N + cc] = half(sgOut[e]);
+                            }
+                        }
+                        simdgroup_barrier(mem_flags::mem_threadgroup);
+                    }
+                }
+            }
+        }
+
+        // 64x64 zero-spill streamed simdgroup_matrix<half, 8, 8> -> FP32 acc -> FP32 output GEMM (10,496 B TG).
+        kernel void gemm_fp16_f32(
+            device const ushort* A [[buffer(0)]],
+            device const ushort* B [[buffer(1)]],
+            device float* C [[buffer(2)]],
+            constant GemmParams& params [[buffer(3)]],
+            uint tidLinear [[thread_index_in_threadgroup]],
+            uint simdId [[simdgroup_index_in_threadgroup]],
+            uint2 rawTgid [[threadgroup_position_in_grid]],
+            uint2 numTg [[threadgroups_per_grid]])
+        {
+            threadgroup half sA[2][BM * SA_STRIDE_F16_DB16];
+            threadgroup half sB[2][BK_DB16 * SB_STRIDE_F16_DB16];
+            threadgroup float sOut[4u * 64u];
+
+            uint2 tgid = swizzle_tg(rawTgid, numTg.x, numTg.y, 4u);
+            uint blockRow = tgid.y * BM;
+            uint blockCol = tgid.x * BN;
+            if (blockRow >= params.M || blockCol >= params.N) {
+                return;
+            }
+
+            uint sgRow = (simdId >> 1) * 32u;
+            uint sgCol = (simdId & 1u) * 32u;
+
+            simdgroup_matrix<float, 8, 8> acc[4][4];
+            for (uint ti = 0; ti < 4u; ++ti)
+                for (uint tj = 0; tj < 4u; ++tj)
+                    acc[ti][tj] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+
+            device const half* Ah = (device const half*)A;
+            device const half* Bh = (device const half*)B;
+
+            bool fullTile = (blockRow + BM <= params.M) && (blockCol + BN <= params.N);
+            bool fastDirect = (params.transA == 0u) && (params.transB == 0u) && fullTile && ((params.K & 7u) == 0u);
+
+            if (fastDirect) {
+                device const half* aPtr = Ah + ulong(blockRow + sgRow) * params.K;
+                device const half* bPtr = Bh + (blockCol + sgCol);
+                for (uint kk = 0; kk < params.K; kk += 8u) {
+                    simdgroup_matrix<half, 8, 8> fA0, fA1, fB;
+                    simdgroup_load(fA0, aPtr + kk, params.K);
+                    simdgroup_load(fA1, aPtr + ulong(8u) * params.K + kk, params.K);
+                    for (uint tj = 0; tj < 4u; ++tj) {
+                        simdgroup_load(fB, bPtr + ulong(kk) * params.N + tj * 8u, params.N);
+                        simdgroup_multiply_accumulate(acc[0][tj], fA0, fB, acc[0][tj]);
+                        simdgroup_multiply_accumulate(acc[1][tj], fA1, fB, acc[1][tj]);
+                    }
+                    simdgroup_load(fA0, aPtr + ulong(16u) * params.K + kk, params.K);
+                    simdgroup_load(fA1, aPtr + ulong(24u) * params.K + kk, params.K);
+                    for (uint tj = 0; tj < 4u; ++tj) {
+                        simdgroup_load(fB, bPtr + ulong(kk) * params.N + tj * 8u, params.N);
+                        simdgroup_multiply_accumulate(acc[2][tj], fA0, fB, acc[2][tj]);
+                        simdgroup_multiply_accumulate(acc[3][tj], fA1, fB, acc[3][tj]);
+                    }
+                }
+            } else {
+                uint kTiles = (params.K + BK_DB16 - 1u) / BK_DB16;
+                for (uint idx = tidLinear; idx < BM * BK_DB16; idx += 128u) {
+                    uint rA = idx >> 4;
+                    uint cA = idx & 15u;
+                    uint gRowA = blockRow + rA;
+                    uint gColA = cA;
+                    half valA = half(0.0h);
+                    if (gRowA < params.M && gColA < params.K) {
+                        ulong offA = (params.transA == 0u) ? (ulong(gRowA) * params.K + gColA) : (ulong(gColA) * params.M + gRowA);
+                        valA = Ah[offA];
+                    }
+                    sA[0][rA * SA_STRIDE_F16_DB16 + cA] = valA;
+                }
+                for (uint idx = tidLinear; idx < BK_DB16 * BN; idx += 128u) {
+                    uint rB = idx >> 6;
+                    uint cB = idx & 63u;
+                    uint gRowB = rB;
+                    uint gColB = blockCol + cB;
+                    half valB = half(0.0h);
+                    if (gRowB < params.K && gColB < params.N) {
+                        ulong offB = (params.transB == 0u) ? (ulong(gRowB) * params.N + gColB) : (ulong(gColB) * params.K + gRowB);
+                        valB = Bh[offB];
+                    }
+                    sB[0][rB * SB_STRIDE_F16_DB16 + cB] = valB;
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+
+                uint buf = 0u;
+                for (uint kt = 0u; kt < kTiles; ++kt) {
+                    uint nxt = 1u - buf;
+                    if (kt + 1u < kTiles) {
+                        uint nextK = (kt + 1u) * BK_DB16;
+                        for (uint idx = tidLinear; idx < BM * BK_DB16; idx += 128u) {
+                            uint rA = idx >> 4;
+                            uint cA = idx & 15u;
+                            uint gRowA = blockRow + rA;
+                            uint gColA = nextK + cA;
+                            half valA = half(0.0h);
+                            if (gRowA < params.M && gColA < params.K) {
+                                ulong offA = (params.transA == 0u) ? (ulong(gRowA) * params.K + gColA) : (ulong(gColA) * params.M + gRowA);
+                                valA = Ah[offA];
+                            }
+                            sA[nxt][rA * SA_STRIDE_F16_DB16 + cA] = valA;
+                        }
+                        for (uint idx = tidLinear; idx < BK_DB16 * BN; idx += 128u) {
+                            uint rB = idx >> 6;
+                            uint cB = idx & 63u;
+                            uint gRowB = nextK + rB;
+                            uint gColB = blockCol + cB;
+                            half valB = half(0.0h);
+                            if (gRowB < params.K && gColB < params.N) {
+                                ulong offB = (params.transB == 0u) ? (ulong(gRowB) * params.N + gColB) : (ulong(gColB) * params.K + gRowB);
+                                valB = Bh[offB];
+                            }
+                            sB[nxt][rB * SB_STRIDE_F16_DB16 + cB] = valB;
+                        }
+                    }
+
+                    for (uint kk = 0; kk < BK_DB16; kk += 8u) {
+                        simdgroup_matrix<half, 8, 8> fA0, fA1, fB;
+                        simdgroup_load(fA0, &sA[buf][(sgRow + 0u) * SA_STRIDE_F16_DB16 + kk], SA_STRIDE_F16_DB16);
+                        simdgroup_load(fA1, &sA[buf][(sgRow + 8u) * SA_STRIDE_F16_DB16 + kk], SA_STRIDE_F16_DB16);
+                        for (uint tj = 0; tj < 4u; ++tj) {
+                            simdgroup_load(fB, &sB[buf][kk * SB_STRIDE_F16_DB16 + sgCol + tj * 8u], SB_STRIDE_F16_DB16);
+                            simdgroup_multiply_accumulate(acc[0][tj], fA0, fB, acc[0][tj]);
+                            simdgroup_multiply_accumulate(acc[1][tj], fA1, fB, acc[1][tj]);
+                        }
+                        simdgroup_load(fA0, &sA[buf][(sgRow + 16u) * SA_STRIDE_F16_DB16 + kk], SA_STRIDE_F16_DB16);
+                        simdgroup_load(fA1, &sA[buf][(sgRow + 24u) * SA_STRIDE_F16_DB16 + kk], SA_STRIDE_F16_DB16);
+                        for (uint tj = 0; tj < 4u; ++tj) {
+                            simdgroup_load(fB, &sB[buf][kk * SB_STRIDE_F16_DB16 + sgCol + tj * 8u], SB_STRIDE_F16_DB16);
+                            simdgroup_multiply_accumulate(acc[2][tj], fA0, fB, acc[2][tj]);
+                            simdgroup_multiply_accumulate(acc[3][tj], fA1, fB, acc[3][tj]);
+                        }
+                    }
+
+                    if (kt + 1u < kTiles) {
+                        threadgroup_barrier(mem_flags::mem_threadgroup);
+                    }
+                    buf = nxt;
+                }
+            }
+
+            if (fullTile) {
+                for (uint ti = 0; ti < 4u; ++ti)
+                    for (uint tj = 0; tj < 4u; ++tj)
+                        simdgroup_store(acc[ti][tj], &C[ulong(blockRow + sgRow + ti * 8u) * params.N + blockCol + sgCol + tj * 8u], params.N);
+            } else {
+                threadgroup float* sgOut = &sOut[simdId * 64u];
+                uint lane = tidLinear & 31u;
+                for (uint ti = 0; ti < 4u; ++ti) {
+                    for (uint tj = 0; tj < 4u; ++tj) {
+                        simdgroup_store(acc[ti][tj], sgOut, 8u);
+                        simdgroup_barrier(mem_flags::mem_threadgroup);
+                        uint baseR = blockRow + sgRow + ti * 8u;
+                        uint baseC = blockCol + sgCol + tj * 8u;
+                        for (uint e = lane; e < 64u; e += 32u) {
+                            uint cr = baseR + (e >> 3);
+                            uint cc = baseC + (e & 7u);
+                            if (cr < params.M && cc < params.N) {
+                                C[ulong(cr) * params.N + cc] = sgOut[e];
+                            }
+                        }
+                        simdgroup_barrier(mem_flags::mem_threadgroup);
+                    }
+                }
+            }
+        }
+
+        // 64x64 double-buffered streamed simdgroup_matrix<float, 8, 8> BF16 -> BF16 GEMM (portable M1-M6 ushort decode, 11,520 B TG).
         kernel void gemm_bf16_bf16(
             device const ushort* A [[buffer(0)]],
             device const ushort* B [[buffer(1)]],
@@ -495,100 +735,145 @@ internal static unsafe class MetalGemmKernel
             constant GemmParams& params [[buffer(3)]],
             uint tidLinear [[thread_index_in_threadgroup]],
             uint simdId [[simdgroup_index_in_threadgroup]],
-            uint2 tgid [[threadgroup_position_in_grid]])
+            uint2 rawTgid [[threadgroup_position_in_grid]],
+            uint2 numTg [[threadgroups_per_grid]])
         {
-            threadgroup float sA[BM_F32 * SA_STRIDE_F32];
-            threadgroup float sB[BK * SB_STRIDE_F32];
+            threadgroup float sA[2][BM * SA_STRIDE_DB8];
+            threadgroup float sB[2][BK_DB8 * SB_STRIDE_DB8];
             threadgroup float sOut[4u * 64u];
 
-            uint blockRow = tgid.y * BM_F32;
-            uint blockCol = tgid.x * BN_F32;
-            uint sgRow = (simdId >> 1) * 16u;
-            uint sgCol = (simdId & 1u) * 16u;
+            uint2 tgid = swizzle_tg(rawTgid, numTg.x, numTg.y, 4u);
+            uint blockRow = tgid.y * BM;
+            uint blockCol = tgid.x * BN;
+            if (blockRow >= params.M || blockCol >= params.N) {
+                return;
+            }
 
-            simdgroup_matrix<float, 8, 8> acc[2][2];
-            for (uint ti = 0; ti < 2u; ++ti)
-                for (uint tj = 0; tj < 2u; ++tj)
+            uint sgRow = (simdId >> 1) * 32u;
+            uint sgCol = (simdId & 1u) * 32u;
+
+            simdgroup_matrix<float, 8, 8> acc[4][4];
+            for (uint ti = 0; ti < 4u; ++ti)
+                for (uint tj = 0; tj < 4u; ++tj)
                     acc[ti][tj] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
 
-            bool fastAB = (params.transA == 0u) && (params.transB == 0u) &&
-                          (blockRow + BM_F32 <= params.M) && (blockCol + BN_F32 <= params.N) &&
-                          ((params.K & 3u) == 0u) && ((params.N & 3u) == 0u);
+            bool fullTile = (blockRow + BM <= params.M) && (blockCol + BN <= params.N);
+            bool fastVec = (params.transA == 0u) && (params.transB == 0u) && fullTile &&
+                           ((params.K & 3u) == 0u) && ((params.N & 3u) == 0u);
+            uint kTiles = (params.K + BK_DB8 - 1u) / BK_DB8;
 
-            for (uint kBase = 0; kBase < params.K; kBase += BK) {
-                if (fastAB && kBase + BK <= params.K) {
-                    uint rA = tidLinear >> 2;
-                    uint cA = (tidLinear & 3u) << 2;
-                    ushort4 va = *(device const ushort4*)(A + ulong(blockRow + rA) * params.K + kBase + cA);
-                    threadgroup float* da = sA + rA * SA_STRIDE_F32 + cA;
-                    da[0] = bf16_to_f32(va.x); da[1] = bf16_to_f32(va.y); da[2] = bf16_to_f32(va.z); da[3] = bf16_to_f32(va.w);
-
-                    uint rB = tidLinear >> 3;
-                    uint cB = (tidLinear & 7u) << 2;
-                    ushort4 vb = *(device const ushort4*)(B + ulong(kBase + rB) * params.N + blockCol + cB);
-                    threadgroup float* db = sB + rB * SB_STRIDE_F32 + cB;
-                    db[0] = bf16_to_f32(vb.x); db[1] = bf16_to_f32(vb.y); db[2] = bf16_to_f32(vb.z); db[3] = bf16_to_f32(vb.w);
-                } else {
-                    for (uint idx = tidLinear; idx < BM_F32 * BK; idx += 128u) {
-                        uint rA = idx >> 4;
-                        uint cA = idx & 15u;
-                        uint gRowA = blockRow + rA;
-                        uint gColA = kBase + cA;
-                        float valA = 0.0f;
-                        if (gRowA < params.M && gColA < params.K) {
-                            ulong offsetA = (params.transA == 0u)
-                                ? (ulong(gRowA) * params.K + gColA)
-                                : (ulong(gColA) * params.M + gRowA);
-                            valA = bf16_to_f32(A[offsetA]);
-                        }
-                        sA[rA * SA_STRIDE_F32 + cA] = valA;
+            if (fastVec && BK_DB8 <= params.K) {
+                uint rA = tidLinear >> 1, cA = (tidLinear & 1u) << 2;
+                ushort4 va = *(device const ushort4*)(A + ulong(blockRow + rA) * params.K + cA);
+                *(threadgroup float4*)(&sA[0][rA * SA_STRIDE_DB8 + cA]) = float4(bf16_to_f32(va.x), bf16_to_f32(va.y), bf16_to_f32(va.z), bf16_to_f32(va.w));
+                uint rB = tidLinear >> 4, cB = (tidLinear & 15u) << 2;
+                ushort4 vb = *(device const ushort4*)(B + ulong(rB) * params.N + blockCol + cB);
+                *(threadgroup float4*)(&sB[0][rB * SB_STRIDE_DB8 + cB]) = float4(bf16_to_f32(vb.x), bf16_to_f32(vb.y), bf16_to_f32(vb.z), bf16_to_f32(vb.w));
+            } else {
+                for (uint idx = tidLinear; idx < BM * BK_DB8; idx += 128u) {
+                    uint rA = idx >> 3, cA = idx & 7u;
+                    uint gRowA = blockRow + rA, gColA = cA;
+                    float valA = 0.0f;
+                    if (gRowA < params.M && gColA < params.K) {
+                        ulong offA = (params.transA == 0u) ? (ulong(gRowA) * params.K + gColA) : (ulong(gColA) * params.M + gRowA);
+                        valA = bf16_to_f32(A[offA]);
                     }
-                    for (uint idx = tidLinear; idx < BK * BN_F32; idx += 128u) {
-                        uint rB = idx >> 5;
-                        uint cB = idx & 31u;
-                        uint gRowB = kBase + rB;
-                        uint gColB = blockCol + cB;
-                        float valB = 0.0f;
-                        if (gRowB < params.K && gColB < params.N) {
-                            ulong offsetB = (params.transB == 0u)
-                                ? (ulong(gRowB) * params.N + gColB)
-                                : (ulong(gColB) * params.K + gRowB);
-                            valB = bf16_to_f32(B[offsetB]);
+                    sA[0][rA * SA_STRIDE_DB8 + cA] = valA;
+                }
+                for (uint idx = tidLinear; idx < BK_DB8 * BN; idx += 128u) {
+                    uint rB = idx >> 6, cB = idx & 63u;
+                    uint gRowB = rB, gColB = blockCol + cB;
+                    float valB = 0.0f;
+                    if (gRowB < params.K && gColB < params.N) {
+                        ulong offB = (params.transB == 0u) ? (ulong(gRowB) * params.N + gColB) : (ulong(gColB) * params.K + gRowB);
+                        valB = bf16_to_f32(B[offB]);
+                    }
+                    sB[0][rB * SB_STRIDE_DB8 + cB] = valB;
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            uint buf = 0u;
+            for (uint kt = 0u; kt < kTiles; ++kt) {
+                uint nxt = 1u - buf;
+                if (kt + 1u < kTiles) {
+                    uint nextK = (kt + 1u) * BK_DB8;
+                    if (fastVec && nextK + BK_DB8 <= params.K) {
+                        uint rA = tidLinear >> 1, cA = (tidLinear & 1u) << 2;
+                        ushort4 va = *(device const ushort4*)(A + ulong(blockRow + rA) * params.K + nextK + cA);
+                        *(threadgroup float4*)(&sA[nxt][rA * SA_STRIDE_DB8 + cA]) = float4(bf16_to_f32(va.x), bf16_to_f32(va.y), bf16_to_f32(va.z), bf16_to_f32(va.w));
+                        uint rB = tidLinear >> 4, cB = (tidLinear & 15u) << 2;
+                        ushort4 vb = *(device const ushort4*)(B + ulong(nextK + rB) * params.N + blockCol + cB);
+                        *(threadgroup float4*)(&sB[nxt][rB * SB_STRIDE_DB8 + cB]) = float4(bf16_to_f32(vb.x), bf16_to_f32(vb.y), bf16_to_f32(vb.z), bf16_to_f32(vb.w));
+                    } else {
+                        for (uint idx = tidLinear; idx < BM * BK_DB8; idx += 128u) {
+                            uint rA = idx >> 3, cA = idx & 7u;
+                            uint gRowA = blockRow + rA, gColA = nextK + cA;
+                            float valA = 0.0f;
+                            if (gRowA < params.M && gColA < params.K) {
+                                ulong offA = (params.transA == 0u) ? (ulong(gRowA) * params.K + gColA) : (ulong(gColA) * params.M + gRowA);
+                                valA = bf16_to_f32(A[offA]);
+                            }
+                            sA[nxt][rA * SA_STRIDE_DB8 + cA] = valA;
                         }
-                        sB[rB * SB_STRIDE_F32 + cB] = valB;
+                        for (uint idx = tidLinear; idx < BK_DB8 * BN; idx += 128u) {
+                            uint rB = idx >> 6, cB = idx & 63u;
+                            uint gRowB = nextK + rB, gColB = blockCol + cB;
+                            float valB = 0.0f;
+                            if (gRowB < params.K && gColB < params.N) {
+                                ulong offB = (params.transB == 0u) ? (ulong(gRowB) * params.N + gColB) : (ulong(gColB) * params.K + gRowB);
+                                valB = bf16_to_f32(B[offB]);
+                            }
+                            sB[nxt][rB * SB_STRIDE_DB8 + cB] = valB;
+                        }
                     }
                 }
 
-                threadgroup_barrier(mem_flags::mem_threadgroup);
-
-                for (uint kk = 0; kk < BK; kk += 8u) {
-                    simdgroup_matrix<float, 8, 8> fragA[2];
-                    simdgroup_matrix<float, 8, 8> fragB[2];
-                    for (uint ti = 0; ti < 2u; ++ti)
-                        simdgroup_load(fragA[ti], &sA[(sgRow + ti * 8u) * SA_STRIDE_F32 + kk], SA_STRIDE_F32);
-                    for (uint tj = 0; tj < 2u; ++tj)
-                        simdgroup_load(fragB[tj], &sB[kk * SB_STRIDE_F32 + sgCol + tj * 8u], SB_STRIDE_F32);
-                    for (uint ti = 0; ti < 2u; ++ti)
-                        for (uint tj = 0; tj < 2u; ++tj)
-                            simdgroup_multiply_accumulate(acc[ti][tj], fragA[ti], fragB[tj], acc[ti][tj]);
+                simdgroup_matrix<float, 8, 8> fA0, fA1, fB;
+                simdgroup_load(fA0, &sA[buf][(sgRow + 0u) * SA_STRIDE_DB8], SA_STRIDE_DB8);
+                simdgroup_load(fA1, &sA[buf][(sgRow + 8u) * SA_STRIDE_DB8], SA_STRIDE_DB8);
+                for (uint tj = 0; tj < 4u; ++tj) {
+                    simdgroup_load(fB, &sB[buf][sgCol + tj * 8u], SB_STRIDE_DB8);
+                    simdgroup_multiply_accumulate(acc[0][tj], fA0, fB, acc[0][tj]);
+                    simdgroup_multiply_accumulate(acc[1][tj], fA1, fB, acc[1][tj]);
+                }
+                simdgroup_load(fA0, &sA[buf][(sgRow + 16u) * SA_STRIDE_DB8], SA_STRIDE_DB8);
+                simdgroup_load(fA1, &sA[buf][(sgRow + 24u) * SA_STRIDE_DB8], SA_STRIDE_DB8);
+                for (uint tj = 0; tj < 4u; ++tj) {
+                    simdgroup_load(fB, &sB[buf][sgCol + tj * 8u], SB_STRIDE_DB8);
+                    simdgroup_multiply_accumulate(acc[2][tj], fA0, fB, acc[2][tj]);
+                    simdgroup_multiply_accumulate(acc[3][tj], fA1, fB, acc[3][tj]);
                 }
 
-                threadgroup_barrier(mem_flags::mem_threadgroup);
+                if (kt + 1u < kTiles) {
+                    threadgroup_barrier(mem_flags::mem_threadgroup);
+                }
+                buf = nxt;
             }
 
             threadgroup float* sgOut = &sOut[simdId * 64u];
             uint lane = tidLinear & 31u;
-            for (uint ti = 0; ti < 2u; ++ti) {
-                for (uint tj = 0; tj < 2u; ++tj) {
+            for (uint ti = 0; ti < 4u; ++ti) {
+                for (uint tj = 0; tj < 4u; ++tj) {
                     simdgroup_store(acc[ti][tj], sgOut, 8u);
                     simdgroup_barrier(mem_flags::mem_threadgroup);
                     uint baseR = blockRow + sgRow + ti * 8u;
                     uint baseC = blockCol + sgCol + tj * 8u;
-                    for (uint e = lane; e < 64u; e += 32u) {
-                        uint cr = baseR + (e >> 3);
-                        uint cc = baseC + (e & 7u);
-                        if (cr < params.M && cc < params.N) {
-                            C[ulong(cr) * params.N + cc] = f32_to_bf16(sgOut[e]);
+                    if (fullTile && ((params.N & 3u) == 0u)) {
+                        if (lane < 16u) {
+                            uint e = lane * 4u;
+                            uint cr = baseR + (e >> 3);
+                            uint cc = baseC + (e & 7u);
+                            *(device ushort4*)(C + ulong(cr) * params.N + cc) =
+                                ushort4(f32_to_bf16(sgOut[e]), f32_to_bf16(sgOut[e + 1u]), f32_to_bf16(sgOut[e + 2u]), f32_to_bf16(sgOut[e + 3u]));
+                        }
+                    } else {
+                        for (uint e = lane; e < 64u; e += 32u) {
+                            uint cr = baseR + (e >> 3);
+                            uint cc = baseC + (e & 7u);
+                            if (cr < params.M && cc < params.N) {
+                                C[ulong(cr) * params.N + cc] = f32_to_bf16(sgOut[e]);
+                            }
                         }
                     }
                     simdgroup_barrier(mem_flags::mem_threadgroup);
@@ -596,7 +881,7 @@ internal static unsafe class MetalGemmKernel
             }
         }
 
-        // 32x32 tiled simdgroup_matrix<float, 8, 8> BF16 -> FP32 output GEMM.
+        // 64x64 double-buffered streamed simdgroup_matrix<float, 8, 8> BF16 -> FP32 output GEMM (11,520 B TG).
         kernel void gemm_bf16_f32(
             device const ushort* A [[buffer(0)]],
             device const ushort* B [[buffer(1)]],
@@ -604,96 +889,131 @@ internal static unsafe class MetalGemmKernel
             constant GemmParams& params [[buffer(3)]],
             uint tidLinear [[thread_index_in_threadgroup]],
             uint simdId [[simdgroup_index_in_threadgroup]],
-            uint2 tgid [[threadgroup_position_in_grid]])
+            uint2 rawTgid [[threadgroup_position_in_grid]],
+            uint2 numTg [[threadgroups_per_grid]])
         {
-            threadgroup float sA[BM_F32 * SA_STRIDE_F32];
-            threadgroup float sB[BK * SB_STRIDE_F32];
+            threadgroup float sA[2][BM * SA_STRIDE_DB8];
+            threadgroup float sB[2][BK_DB8 * SB_STRIDE_DB8];
             threadgroup float sOut[4u * 64u];
 
-            uint blockRow = tgid.y * BM_F32;
-            uint blockCol = tgid.x * BN_F32;
-            uint sgRow = (simdId >> 1) * 16u;
-            uint sgCol = (simdId & 1u) * 16u;
-
-            simdgroup_matrix<float, 8, 8> acc[2][2];
-            for (uint ti = 0; ti < 2u; ++ti)
-                for (uint tj = 0; tj < 2u; ++tj)
-                    acc[ti][tj] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
-
-            bool fastAB = (params.transA == 0u) && (params.transB == 0u) &&
-                          (blockRow + BM_F32 <= params.M) && (blockCol + BN_F32 <= params.N) &&
-                          ((params.K & 3u) == 0u) && ((params.N & 3u) == 0u);
-
-            for (uint kBase = 0; kBase < params.K; kBase += BK) {
-                if (fastAB && kBase + BK <= params.K) {
-                    uint rA = tidLinear >> 2;
-                    uint cA = (tidLinear & 3u) << 2;
-                    ushort4 va = *(device const ushort4*)(A + ulong(blockRow + rA) * params.K + kBase + cA);
-                    threadgroup float* da = sA + rA * SA_STRIDE_F32 + cA;
-                    da[0] = bf16_to_f32(va.x); da[1] = bf16_to_f32(va.y); da[2] = bf16_to_f32(va.z); da[3] = bf16_to_f32(va.w);
-
-                    uint rB = tidLinear >> 3;
-                    uint cB = (tidLinear & 7u) << 2;
-                    ushort4 vb = *(device const ushort4*)(B + ulong(kBase + rB) * params.N + blockCol + cB);
-                    threadgroup float* db = sB + rB * SB_STRIDE_F32 + cB;
-                    db[0] = bf16_to_f32(vb.x); db[1] = bf16_to_f32(vb.y); db[2] = bf16_to_f32(vb.z); db[3] = bf16_to_f32(vb.w);
-                } else {
-                    for (uint idx = tidLinear; idx < BM_F32 * BK; idx += 128u) {
-                        uint rA = idx >> 4;
-                        uint cA = idx & 15u;
-                        uint gRowA = blockRow + rA;
-                        uint gColA = kBase + cA;
-                        float valA = 0.0f;
-                        if (gRowA < params.M && gColA < params.K) {
-                            ulong offsetA = (params.transA == 0u)
-                                ? (ulong(gRowA) * params.K + gColA)
-                                : (ulong(gColA) * params.M + gRowA);
-                            valA = bf16_to_f32(A[offsetA]);
-                        }
-                        sA[rA * SA_STRIDE_F32 + cA] = valA;
-                    }
-                    for (uint idx = tidLinear; idx < BK * BN_F32; idx += 128u) {
-                        uint rB = idx >> 5;
-                        uint cB = idx & 31u;
-                        uint gRowB = kBase + rB;
-                        uint gColB = blockCol + cB;
-                        float valB = 0.0f;
-                        if (gRowB < params.K && gColB < params.N) {
-                            ulong offsetB = (params.transB == 0u)
-                                ? (ulong(gRowB) * params.N + gColB)
-                                : (ulong(gColB) * params.K + gRowB);
-                            valB = bf16_to_f32(B[offsetB]);
-                        }
-                        sB[rB * SB_STRIDE_F32 + cB] = valB;
-                    }
-                }
-
-                threadgroup_barrier(mem_flags::mem_threadgroup);
-
-                for (uint kk = 0; kk < BK; kk += 8u) {
-                    simdgroup_matrix<float, 8, 8> fragA[2];
-                    simdgroup_matrix<float, 8, 8> fragB[2];
-                    for (uint ti = 0; ti < 2u; ++ti)
-                        simdgroup_load(fragA[ti], &sA[(sgRow + ti * 8u) * SA_STRIDE_F32 + kk], SA_STRIDE_F32);
-                    for (uint tj = 0; tj < 2u; ++tj)
-                        simdgroup_load(fragB[tj], &sB[kk * SB_STRIDE_F32 + sgCol + tj * 8u], SB_STRIDE_F32);
-                    for (uint ti = 0; ti < 2u; ++ti)
-                        for (uint tj = 0; tj < 2u; ++tj)
-                            simdgroup_multiply_accumulate(acc[ti][tj], fragA[ti], fragB[tj], acc[ti][tj]);
-                }
-
-                threadgroup_barrier(mem_flags::mem_threadgroup);
+            uint2 tgid = swizzle_tg(rawTgid, numTg.x, numTg.y, 4u);
+            uint blockRow = tgid.y * BM;
+            uint blockCol = tgid.x * BN;
+            if (blockRow >= params.M || blockCol >= params.N) {
+                return;
             }
 
-            if (blockRow + BM_F32 <= params.M && blockCol + BN_F32 <= params.N) {
-                for (uint ti = 0; ti < 2u; ++ti)
-                    for (uint tj = 0; tj < 2u; ++tj)
+            uint sgRow = (simdId >> 1) * 32u;
+            uint sgCol = (simdId & 1u) * 32u;
+
+            simdgroup_matrix<float, 8, 8> acc[4][4];
+            for (uint ti = 0; ti < 4u; ++ti)
+                for (uint tj = 0; tj < 4u; ++tj)
+                    acc[ti][tj] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+
+            bool fullTile = (blockRow + BM <= params.M) && (blockCol + BN <= params.N);
+            bool fastVec = (params.transA == 0u) && (params.transB == 0u) && fullTile &&
+                           ((params.K & 3u) == 0u) && ((params.N & 3u) == 0u);
+            uint kTiles = (params.K + BK_DB8 - 1u) / BK_DB8;
+
+            if (fastVec && BK_DB8 <= params.K) {
+                uint rA = tidLinear >> 1, cA = (tidLinear & 1u) << 2;
+                ushort4 va = *(device const ushort4*)(A + ulong(blockRow + rA) * params.K + cA);
+                *(threadgroup float4*)(&sA[0][rA * SA_STRIDE_DB8 + cA]) = float4(bf16_to_f32(va.x), bf16_to_f32(va.y), bf16_to_f32(va.z), bf16_to_f32(va.w));
+                uint rB = tidLinear >> 4, cB = (tidLinear & 15u) << 2;
+                ushort4 vb = *(device const ushort4*)(B + ulong(rB) * params.N + blockCol + cB);
+                *(threadgroup float4*)(&sB[0][rB * SB_STRIDE_DB8 + cB]) = float4(bf16_to_f32(vb.x), bf16_to_f32(vb.y), bf16_to_f32(vb.z), bf16_to_f32(vb.w));
+            } else {
+                for (uint idx = tidLinear; idx < BM * BK_DB8; idx += 128u) {
+                    uint rA = idx >> 3, cA = idx & 7u;
+                    uint gRowA = blockRow + rA, gColA = cA;
+                    float valA = 0.0f;
+                    if (gRowA < params.M && gColA < params.K) {
+                        ulong offA = (params.transA == 0u) ? (ulong(gRowA) * params.K + gColA) : (ulong(gColA) * params.M + gRowA);
+                        valA = bf16_to_f32(A[offA]);
+                    }
+                    sA[0][rA * SA_STRIDE_DB8 + cA] = valA;
+                }
+                for (uint idx = tidLinear; idx < BK_DB8 * BN; idx += 128u) {
+                    uint rB = idx >> 6, cB = idx & 63u;
+                    uint gRowB = rB, gColB = blockCol + cB;
+                    float valB = 0.0f;
+                    if (gRowB < params.K && gColB < params.N) {
+                        ulong offB = (params.transB == 0u) ? (ulong(gRowB) * params.N + gColB) : (ulong(gColB) * params.K + gRowB);
+                        valB = bf16_to_f32(B[offB]);
+                    }
+                    sB[0][rB * SB_STRIDE_DB8 + cB] = valB;
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            uint buf = 0u;
+            for (uint kt = 0u; kt < kTiles; ++kt) {
+                uint nxt = 1u - buf;
+                if (kt + 1u < kTiles) {
+                    uint nextK = (kt + 1u) * BK_DB8;
+                    if (fastVec && nextK + BK_DB8 <= params.K) {
+                        uint rA = tidLinear >> 1, cA = (tidLinear & 1u) << 2;
+                        ushort4 va = *(device const ushort4*)(A + ulong(blockRow + rA) * params.K + nextK + cA);
+                        *(threadgroup float4*)(&sA[nxt][rA * SA_STRIDE_DB8 + cA]) = float4(bf16_to_f32(va.x), bf16_to_f32(va.y), bf16_to_f32(va.z), bf16_to_f32(va.w));
+                        uint rB = tidLinear >> 4, cB = (tidLinear & 15u) << 2;
+                        ushort4 vb = *(device const ushort4*)(B + ulong(nextK + rB) * params.N + blockCol + cB);
+                        *(threadgroup float4*)(&sB[nxt][rB * SB_STRIDE_DB8 + cB]) = float4(bf16_to_f32(vb.x), bf16_to_f32(vb.y), bf16_to_f32(vb.z), bf16_to_f32(vb.w));
+                    } else {
+                        for (uint idx = tidLinear; idx < BM * BK_DB8; idx += 128u) {
+                            uint rA = idx >> 3, cA = idx & 7u;
+                            uint gRowA = blockRow + rA, gColA = nextK + cA;
+                            float valA = 0.0f;
+                            if (gRowA < params.M && gColA < params.K) {
+                                ulong offA = (params.transA == 0u) ? (ulong(gRowA) * params.K + gColA) : (ulong(gColA) * params.M + gRowA);
+                                valA = bf16_to_f32(A[offA]);
+                            }
+                            sA[nxt][rA * SA_STRIDE_DB8 + cA] = valA;
+                        }
+                        for (uint idx = tidLinear; idx < BK_DB8 * BN; idx += 128u) {
+                            uint rB = idx >> 6, cB = idx & 63u;
+                            uint gRowB = nextK + rB, gColB = blockCol + cB;
+                            float valB = 0.0f;
+                            if (gRowB < params.K && gColB < params.N) {
+                                ulong offB = (params.transB == 0u) ? (ulong(gRowB) * params.N + gColB) : (ulong(gColB) * params.K + gRowB);
+                                valB = bf16_to_f32(B[offB]);
+                            }
+                            sB[nxt][rB * SB_STRIDE_DB8 + cB] = valB;
+                        }
+                    }
+                }
+
+                simdgroup_matrix<float, 8, 8> fA0, fA1, fB;
+                simdgroup_load(fA0, &sA[buf][(sgRow + 0u) * SA_STRIDE_DB8], SA_STRIDE_DB8);
+                simdgroup_load(fA1, &sA[buf][(sgRow + 8u) * SA_STRIDE_DB8], SA_STRIDE_DB8);
+                for (uint tj = 0; tj < 4u; ++tj) {
+                    simdgroup_load(fB, &sB[buf][sgCol + tj * 8u], SB_STRIDE_DB8);
+                    simdgroup_multiply_accumulate(acc[0][tj], fA0, fB, acc[0][tj]);
+                    simdgroup_multiply_accumulate(acc[1][tj], fA1, fB, acc[1][tj]);
+                }
+                simdgroup_load(fA0, &sA[buf][(sgRow + 16u) * SA_STRIDE_DB8], SA_STRIDE_DB8);
+                simdgroup_load(fA1, &sA[buf][(sgRow + 24u) * SA_STRIDE_DB8], SA_STRIDE_DB8);
+                for (uint tj = 0; tj < 4u; ++tj) {
+                    simdgroup_load(fB, &sB[buf][sgCol + tj * 8u], SB_STRIDE_DB8);
+                    simdgroup_multiply_accumulate(acc[2][tj], fA0, fB, acc[2][tj]);
+                    simdgroup_multiply_accumulate(acc[3][tj], fA1, fB, acc[3][tj]);
+                }
+
+                if (kt + 1u < kTiles) {
+                    threadgroup_barrier(mem_flags::mem_threadgroup);
+                }
+                buf = nxt;
+            }
+
+            if (fullTile) {
+                for (uint ti = 0; ti < 4u; ++ti)
+                    for (uint tj = 0; tj < 4u; ++tj)
                         simdgroup_store(acc[ti][tj], &C[ulong(blockRow + sgRow + ti * 8u) * params.N + blockCol + sgCol + tj * 8u], params.N);
             } else {
                 threadgroup float* sgOut = &sOut[simdId * 64u];
                 uint lane = tidLinear & 31u;
-                for (uint ti = 0; ti < 2u; ++ti) {
-                    for (uint tj = 0; tj < 2u; ++tj) {
+                for (uint ti = 0; ti < 4u; ++ti) {
+                    for (uint tj = 0; tj < 4u; ++tj) {
                         simdgroup_store(acc[ti][tj], sgOut, 8u);
                         simdgroup_barrier(mem_flags::mem_threadgroup);
                         uint baseR = blockRow + sgRow + ti * 8u;
@@ -713,7 +1033,6 @@ internal static unsafe class MetalGemmKernel
 
         // simdgroup_matrix FlashAttention forward kernel (BR=32, BC=16, D <= 128, D % 8 == 0, D_K == D_V).
         // Threadgroup memory: (128*20 + 16*132 + 4*8*20) * 4 = 21,248 B (< 32 KiB).
-        // Grid: (ceil(seqQ / 32), headsQ, batch), Threadgroup: (128, 1, 1) (4 simdgroups, 8 Q rows each).
         constant uint FA_SG_BR = 32u;
         constant uint FA_SG_BC = 16u;
         constant uint FA_KT_STRIDE = 20u;
@@ -759,9 +1078,6 @@ internal static unsafe class MetalGemmKernel
             uint qBlockStart = tgid.x * FA_SG_BR;
             uint qSgStart = qBlockStart + simdId * 8u;
 
-            // Load Q[32 x D] into s_V? Wait: reuse s_Kt[32 x 132]? No, stage 8xD per simdgroup via s_V[simdId*4..]?
-            // Better: load Q directly from global when full 8 rows in bounds, or stage via s_Kt (128*20=2560 floats >= 4*8*D? 4*8*128=4096).
-            // Simply stage 2 halves of 16 Q rows via s_V (16*132 floats) sequentially, 1 barrier per half.
             simdgroup_matrix<float, 8, 8> qFrag[16];
             simdgroup_matrix<float, 8, 8> oAcc[16];
             for (uint db = 0; db < dBlocks; ++db) {
@@ -788,8 +1104,8 @@ internal static unsafe class MetalGemmKernel
             }
 
             threadgroup float* myS = &s_S[simdId * (8u * FA_S_STRIDE)];
-            uint rowInSg = lane >> 2;  // 0..7
-            uint subLane = lane & 3u;  // 0..3
+            uint rowInSg = lane >> 2;
+            uint subLane = lane & 3u;
             uint qRow = qSgStart + rowInSg;
             float m_prev = -INFINITY;
             float l_prev = 0.0f;
@@ -811,7 +1127,6 @@ internal static unsafe class MetalGemmKernel
                 }
                 threadgroup_barrier(mem_flags::mem_threadgroup);
 
-                // S[8 x 16] = Q[8 x D] * K^T[D x 16]
                 simdgroup_matrix<float, 8, 8> sFrag0 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
                 simdgroup_matrix<float, 8, 8> sFrag1 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
                 for (uint db = 0; db < dBlocks; ++db) {
@@ -826,7 +1141,6 @@ internal static unsafe class MetalGemmKernel
                 simdgroup_store(sFrag1, myS + 8u, FA_S_STRIDE);
                 simdgroup_barrier(mem_flags::mem_threadgroup);
 
-                // Online softmax over 8 rows x 16 cols (4 lanes per row, 4 cols per lane).
                 uint cBase = subLane * 4u;
                 float sVals[4];
                 float m_tile = -INFINITY;
@@ -873,9 +1187,7 @@ internal static unsafe class MetalGemmKernel
                 simdgroup_load(pFrag1, myS + 8u, FA_S_STRIDE);
                 simdgroup_barrier(mem_flags::mem_threadgroup);
 
-                // Rescale existing oAcc[db] via diagonal alpha matrix if not first tile.
                 if (kStart > 0u) {
-                    // Clear 8x8 diagonal tile in myS using 2 stores/lane.
                     myS[rowInSg * FA_S_STRIDE + cBase + 0u] = (cBase + 0u == rowInSg) ? alpha : 0.0f;
                     myS[rowInSg * FA_S_STRIDE + cBase + 1u] = (cBase + 1u == rowInSg) ? alpha : 0.0f;
                     myS[rowInSg * FA_S_STRIDE + cBase + 2u] = (cBase + 2u == rowInSg) ? alpha : 0.0f;
@@ -892,7 +1204,6 @@ internal static unsafe class MetalGemmKernel
                     simdgroup_barrier(mem_flags::mem_threadgroup);
                 }
 
-                // O += P * V
                 for (uint db = 0; db < dBlocks; ++db) {
                     simdgroup_matrix<float, 8, 8> v0, v1;
                     simdgroup_load(v0, &s_V[db * 8u], FA_V_STRIDE);
@@ -903,7 +1214,6 @@ internal static unsafe class MetalGemmKernel
                 threadgroup_barrier(mem_flags::mem_threadgroup);
             }
 
-            // Final 1/l_prev row normalization via diagonal matrix.
             float invL = (l_prev > 0.0f) ? (1.0f / l_prev) : 0.0f;
             uint cBase = subLane * 4u;
             myS[rowInSg * FA_S_STRIDE + cBase + 0u] = (cBase + 0u == rowInSg) ? invL : 0.0f;
@@ -1110,6 +1420,258 @@ internal static unsafe class MetalGemmKernel
         }
         """;
 
+    // =========================================================================
+    // Tier 2: Metal 4.0/4.1 mpp::tensor_ops::matmul2d In-Core Neural Accelerator Kernels
+    // Compiled dynamically on Apple10/Apple11+ (M5/M6) with graceful fallback to Tier 1.
+    // Dedicated per-(TransA, TransB) entry points eliminate branch/register union bloat.
+    // =========================================================================
+    internal const string Metal4TensorOpsKernelSource = """
+        #include <metal_stdlib>
+        #include <metal_tensor>
+        #include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
+        using namespace metal;
+        using namespace mpp::tensor_ops;
+
+        struct GemmParams {
+            uint M;
+            uint N;
+            uint K;
+            uint transA;
+            uint transB;
+        };
+
+        inline uint2 swizzle_tg(uint2 tgid, uint gridX, uint gridY, uint swizzleM) {
+            uint groupIdx = tgid.y / swizzleM;
+            uint firstM = groupIdx * swizzleM;
+            uint groupSizeM = min(swizzleM, gridY - firstM);
+            uint linearStrip = (tgid.y - firstM) * gridX + tgid.x;
+            return uint2(linearStrip / groupSizeM, firstM + (linearStrip % groupSizeM));
+        }
+
+        template <typename TIn, typename TOut, int BM, int BN, int NumSg, bool TransA, bool TransB, uint SwizzleM>
+        inline void run_m4_matmul2d(
+            device const TIn* A,
+            device const TIn* B,
+            device TOut* C,
+            constant GemmParams& p,
+            uint2 rawTgid,
+            uint2 numTg)
+        {
+            uint2 tgid = swizzle_tg(rawTgid, numTg.x, numTg.y, SwizzleM);
+            int mStart = int(tgid.y) * BM;
+            int nStart = int(tgid.x) * BN;
+            if (mStart >= int(p.M) || nStart >= int(p.N)) {
+                return;
+            }
+
+            int aExt0 = TransA ? int(p.M) : int(p.K);
+            int aExt1 = TransA ? int(p.K) : int(p.M);
+            int bExt0 = TransB ? int(p.K) : int(p.N);
+            int bExt1 = TransB ? int(p.N) : int(p.K);
+
+            tensor<device TIn, dextents<int32_t, 2>, tensor_inline> tA((device TIn*)A, dextents<int32_t, 2>(aExt0, aExt1));
+            tensor<device TIn, dextents<int32_t, 2>, tensor_inline> tB((device TIn*)B, dextents<int32_t, 2>(bExt0, bExt1));
+            tensor<device TOut, dextents<int32_t, 2>, tensor_inline> tC(C, dextents<int32_t, 2>(int(p.N), int(p.M)));
+
+            constexpr auto desc = matmul2d_descriptor(
+                BM,
+                BN,
+                static_cast<int>(dynamic_extent),
+                TransA,
+                TransB,
+                false,
+                matmul2d_descriptor::mode::multiply);
+            using Scope = conditional_t<NumSg == 1, execution_simdgroup, execution_simdgroups<NumSg>>;
+            matmul2d<desc, Scope> op;
+
+            if constexpr (is_same_v<TOut, float>) {
+                if constexpr (!TransA && !TransB) {
+                    if (mStart + BM <= int(p.M) && nStart + BN <= int(p.N)) {
+                        auto sA = tA.template slice<dynamic_extent, BM>(0, mStart);
+                        auto sB = tB.template slice<BN, dynamic_extent>(nStart, 0);
+                        auto sC = tC.template slice<BN, BM>(nStart, mStart);
+                        op.run(sA, sB, sC);
+                        return;
+                    }
+                }
+                auto mA = TransA ? tA.slice(mStart, 0) : tA.slice(0, mStart);
+                auto mB = TransB ? tB.slice(0, nStart) : tB.slice(nStart, 0);
+                auto mC = tC.slice(nStart, mStart);
+                op.run(mA, mB, mC);
+            } else {
+                if constexpr (!TransA && !TransB) {
+                    if (mStart + BM <= int(p.M) && nStart + BN <= int(p.N)) {
+                        auto sA = tA.template slice<dynamic_extent, BM>(0, mStart);
+                        auto sB = tB.template slice<BN, dynamic_extent>(nStart, 0);
+                        auto sC = tC.template slice<BN, BM>(nStart, mStart);
+                        auto cT = op.template get_destination_cooperative_tensor<remove_addrspace_t<decltype(sA)>, remove_addrspace_t<decltype(sB)>, float>();
+                        #pragma clang loop unroll(full)
+                        for (uint16_t i = 0; i < cT.get_capacity(); ++i) {
+                            if (cT.is_valid_element(i)) cT[i] = 0.0f;
+                        }
+                        op.run(sA, sB, cT);
+                        auto cOut = op.template get_destination_cooperative_tensor<remove_addrspace_t<decltype(sA)>, remove_addrspace_t<decltype(sB)>, TOut>();
+                        #pragma clang loop unroll(full)
+                        for (uint16_t i = 0; i < cT.get_capacity(); ++i) {
+                            if (cT.is_valid_element(i)) cOut[i] = TOut(cT[i]);
+                        }
+                        cOut.store(sC);
+                        return;
+                    }
+                }
+                auto mA = TransA ? tA.slice(mStart, 0) : tA.slice(0, mStart);
+                auto mB = TransB ? tB.slice(0, nStart) : tB.slice(nStart, 0);
+                auto mC = tC.slice(nStart, mStart);
+                auto cT = op.template get_destination_cooperative_tensor<remove_addrspace_t<decltype(mA)>, remove_addrspace_t<decltype(mB)>, float>();
+                #pragma clang loop unroll(full)
+                for (uint16_t i = 0; i < cT.get_capacity(); ++i) {
+                    if (cT.is_valid_element(i)) cT[i] = 0.0f;
+                }
+                op.run(mA, mB, cT);
+                auto cOut = op.template get_destination_cooperative_tensor<remove_addrspace_t<decltype(mA)>, remove_addrspace_t<decltype(mB)>, TOut>();
+                #pragma clang loop unroll(full)
+                for (uint16_t i = 0; i < cT.get_capacity(); ++i) {
+                    if (cT.is_valid_element(i)) cOut[i] = TOut(cT[i]);
+                }
+                cOut.store(mC);
+            }
+        }
+
+        // FP32 (32x32, 1 simdgroup = 32 threads)
+        kernel void m4_fp32_nn(device const float* A [[buffer(0)]], device const float* B [[buffer(1)]], device float* C [[buffer(2)]], constant GemmParams& p [[buffer(3)]], uint2 tgid [[threadgroup_position_in_grid]], uint2 numTg [[threadgroups_per_grid]]) { run_m4_matmul2d<float, float, 32, 32, 1, false, false, 8u>(A, B, C, p, tgid, numTg); }
+        kernel void m4_fp32_nt(device const float* A [[buffer(0)]], device const float* B [[buffer(1)]], device float* C [[buffer(2)]], constant GemmParams& p [[buffer(3)]], uint2 tgid [[threadgroup_position_in_grid]], uint2 numTg [[threadgroups_per_grid]]) { run_m4_matmul2d<float, float, 32, 32, 1, false, true,  8u>(A, B, C, p, tgid, numTg); }
+        kernel void m4_fp32_tn(device const float* A [[buffer(0)]], device const float* B [[buffer(1)]], device float* C [[buffer(2)]], constant GemmParams& p [[buffer(3)]], uint2 tgid [[threadgroup_position_in_grid]], uint2 numTg [[threadgroups_per_grid]]) { run_m4_matmul2d<float, float, 32, 32, 1, true,  false, 8u>(A, B, C, p, tgid, numTg); }
+        kernel void m4_fp32_tt(device const float* A [[buffer(0)]], device const float* B [[buffer(1)]], device float* C [[buffer(2)]], constant GemmParams& p [[buffer(3)]], uint2 tgid [[threadgroup_position_in_grid]], uint2 numTg [[threadgroups_per_grid]]) { run_m4_matmul2d<float, float, 32, 32, 1, true,  true,  8u>(A, B, C, p, tgid, numTg); }
+
+        // FP16 -> FP16 (64x128, 4 simdgroups = 128 threads, IEEE FP32 cooperative_tensor acc)
+        kernel void m4_fp16_f16_nn(device const half* A [[buffer(0)]], device const half* B [[buffer(1)]], device half* C [[buffer(2)]], constant GemmParams& p [[buffer(3)]], uint2 tgid [[threadgroup_position_in_grid]], uint2 numTg [[threadgroups_per_grid]]) { run_m4_matmul2d<half, half, 64, 128, 4, false, false, 4u>(A, B, C, p, tgid, numTg); }
+        kernel void m4_fp16_f16_nt(device const half* A [[buffer(0)]], device const half* B [[buffer(1)]], device half* C [[buffer(2)]], constant GemmParams& p [[buffer(3)]], uint2 tgid [[threadgroup_position_in_grid]], uint2 numTg [[threadgroups_per_grid]]) { run_m4_matmul2d<half, half, 64, 128, 4, false, true,  4u>(A, B, C, p, tgid, numTg); }
+        kernel void m4_fp16_f16_tn(device const half* A [[buffer(0)]], device const half* B [[buffer(1)]], device half* C [[buffer(2)]], constant GemmParams& p [[buffer(3)]], uint2 tgid [[threadgroup_position_in_grid]], uint2 numTg [[threadgroups_per_grid]]) { run_m4_matmul2d<half, half, 64, 128, 4, true,  false, 4u>(A, B, C, p, tgid, numTg); }
+        kernel void m4_fp16_f16_tt(device const half* A [[buffer(0)]], device const half* B [[buffer(1)]], device half* C [[buffer(2)]], constant GemmParams& p [[buffer(3)]], uint2 tgid [[threadgroup_position_in_grid]], uint2 numTg [[threadgroups_per_grid]]) { run_m4_matmul2d<half, half, 64, 128, 4, true,  true,  4u>(A, B, C, p, tgid, numTg); }
+
+        // FP16 -> FP32 (64x128, 4 simdgroups = 128 threads)
+        kernel void m4_fp16_f32_nn(device const half* A [[buffer(0)]], device const half* B [[buffer(1)]], device float* C [[buffer(2)]], constant GemmParams& p [[buffer(3)]], uint2 tgid [[threadgroup_position_in_grid]], uint2 numTg [[threadgroups_per_grid]]) { run_m4_matmul2d<half, float, 64, 128, 4, false, false, 4u>(A, B, C, p, tgid, numTg); }
+        kernel void m4_fp16_f32_nt(device const half* A [[buffer(0)]], device const half* B [[buffer(1)]], device float* C [[buffer(2)]], constant GemmParams& p [[buffer(3)]], uint2 tgid [[threadgroup_position_in_grid]], uint2 numTg [[threadgroups_per_grid]]) { run_m4_matmul2d<half, float, 64, 128, 4, false, true,  4u>(A, B, C, p, tgid, numTg); }
+        kernel void m4_fp16_f32_tn(device const half* A [[buffer(0)]], device const half* B [[buffer(1)]], device float* C [[buffer(2)]], constant GemmParams& p [[buffer(3)]], uint2 tgid [[threadgroup_position_in_grid]], uint2 numTg [[threadgroups_per_grid]]) { run_m4_matmul2d<half, float, 64, 128, 4, true,  false, 4u>(A, B, C, p, tgid, numTg); }
+        kernel void m4_fp16_f32_tt(device const half* A [[buffer(0)]], device const half* B [[buffer(1)]], device float* C [[buffer(2)]], constant GemmParams& p [[buffer(3)]], uint2 tgid [[threadgroup_position_in_grid]], uint2 numTg [[threadgroups_per_grid]]) { run_m4_matmul2d<half, float, 64, 128, 4, true,  true,  4u>(A, B, C, p, tgid, numTg); }
+
+        // BF16 -> BF16 (64x128, 4 simdgroups = 128 threads, IEEE FP32 cooperative_tensor acc)
+        kernel void m4_bf16_bf16_nn(device const bfloat* A [[buffer(0)]], device const bfloat* B [[buffer(1)]], device bfloat* C [[buffer(2)]], constant GemmParams& p [[buffer(3)]], uint2 tgid [[threadgroup_position_in_grid]], uint2 numTg [[threadgroups_per_grid]]) { run_m4_matmul2d<bfloat, bfloat, 64, 128, 4, false, false, 4u>(A, B, C, p, tgid, numTg); }
+        kernel void m4_bf16_bf16_nt(device const bfloat* A [[buffer(0)]], device const bfloat* B [[buffer(1)]], device bfloat* C [[buffer(2)]], constant GemmParams& p [[buffer(3)]], uint2 tgid [[threadgroup_position_in_grid]], uint2 numTg [[threadgroups_per_grid]]) { run_m4_matmul2d<bfloat, bfloat, 64, 128, 4, false, true,  4u>(A, B, C, p, tgid, numTg); }
+        kernel void m4_bf16_bf16_tn(device const bfloat* A [[buffer(0)]], device const bfloat* B [[buffer(1)]], device bfloat* C [[buffer(2)]], constant GemmParams& p [[buffer(3)]], uint2 tgid [[threadgroup_position_in_grid]], uint2 numTg [[threadgroups_per_grid]]) { run_m4_matmul2d<bfloat, bfloat, 64, 128, 4, true,  false, 4u>(A, B, C, p, tgid, numTg); }
+        kernel void m4_bf16_bf16_tt(device const bfloat* A [[buffer(0)]], device const bfloat* B [[buffer(1)]], device bfloat* C [[buffer(2)]], constant GemmParams& p [[buffer(3)]], uint2 tgid [[threadgroup_position_in_grid]], uint2 numTg [[threadgroups_per_grid]]) { run_m4_matmul2d<bfloat, bfloat, 64, 128, 4, true,  true,  4u>(A, B, C, p, tgid, numTg); }
+
+        // BF16 -> FP32 (64x128, 4 simdgroups = 128 threads)
+        kernel void m4_bf16_f32_nn(device const bfloat* A [[buffer(0)]], device const bfloat* B [[buffer(1)]], device float* C [[buffer(2)]], constant GemmParams& p [[buffer(3)]], uint2 tgid [[threadgroup_position_in_grid]], uint2 numTg [[threadgroups_per_grid]]) { run_m4_matmul2d<bfloat, float, 64, 128, 4, false, false, 4u>(A, B, C, p, tgid, numTg); }
+        kernel void m4_bf16_f32_nt(device const bfloat* A [[buffer(0)]], device const bfloat* B [[buffer(1)]], device float* C [[buffer(2)]], constant GemmParams& p [[buffer(3)]], uint2 tgid [[threadgroup_position_in_grid]], uint2 numTg [[threadgroups_per_grid]]) { run_m4_matmul2d<bfloat, float, 64, 128, 4, false, true,  4u>(A, B, C, p, tgid, numTg); }
+        kernel void m4_bf16_f32_tn(device const bfloat* A [[buffer(0)]], device const bfloat* B [[buffer(1)]], device float* C [[buffer(2)]], constant GemmParams& p [[buffer(3)]], uint2 tgid [[threadgroup_position_in_grid]], uint2 numTg [[threadgroups_per_grid]]) { run_m4_matmul2d<bfloat, float, 64, 128, 4, true,  false, 4u>(A, B, C, p, tgid, numTg); }
+        kernel void m4_bf16_f32_tt(device const bfloat* A [[buffer(0)]], device const bfloat* B [[buffer(1)]], device float* C [[buffer(2)]], constant GemmParams& p [[buffer(3)]], uint2 tgid [[threadgroup_position_in_grid]], uint2 numTg [[threadgroups_per_grid]]) { run_m4_matmul2d<bfloat, float, 64, 128, 4, true,  true,  4u>(A, B, C, p, tgid, numTg); }
+        """;
+
+    private sealed class CachedNoCopyBufferLease : IDisposable
+    {
+        public readonly IntPtr DeviceHandle;
+        private IntPtr _bufferHandle;
+
+        public IntPtr BufferHandle => Volatile.Read(ref _bufferHandle);
+
+        public CachedNoCopyBufferLease(IntPtr deviceHandle, IntPtr bufferHandle)
+        {
+            DeviceHandle = deviceHandle;
+            _bufferHandle = bufferHandle;
+        }
+
+        public void Dispose()
+        {
+            IntPtr h = Interlocked.Exchange(ref _bufferHandle, IntPtr.Zero);
+            if (h != IntPtr.Zero && (OperatingSystem.IsMacOS() || OperatingSystem.IsIOS()))
+            {
+                ReleaseObjectiveCObjectSafe(h);
+            }
+        }
+    }
+
+    private readonly struct HostTensorBinding<T> : IDisposable where T : unmanaged
+    {
+        private readonly NativeMemoryBlock<T>? _pinnedBlock;
+        private readonly IntPtr _tempMtlBuffer;
+        private readonly ScratchLease _scratch;
+        public readonly IntPtr BufferHandle;
+        public readonly nuint ByteOffset;
+        public readonly bool IsZeroCopy;
+
+        public HostTensorBinding(NativeMemoryBlock<T> pinnedBlock, IntPtr bufferHandle, nuint byteOffset, IntPtr tempMtlBuffer = default)
+        {
+            _pinnedBlock = pinnedBlock;
+            _tempMtlBuffer = tempMtlBuffer;
+            _scratch = default;
+            BufferHandle = bufferHandle;
+            ByteOffset = byteOffset;
+            IsZeroCopy = true;
+        }
+
+        public HostTensorBinding(ScratchLease scratch)
+        {
+            _pinnedBlock = null;
+            _tempMtlBuffer = IntPtr.Zero;
+            _scratch = scratch;
+            BufferHandle = scratch.BufferHandle;
+            ByteOffset = 0;
+            IsZeroCopy = false;
+        }
+
+        public void CommitWriteBack(Span<T> destination)
+        {
+            if (!IsZeroCopy)
+            {
+                new ReadOnlySpan<T>(_scratch.HostPtr, destination.Length).CopyTo(destination);
+            }
+        }
+
+        public void Dispose()
+        {
+            if (IsZeroCopy)
+            {
+                if (_tempMtlBuffer != IntPtr.Zero && (OperatingSystem.IsMacOS() || OperatingSystem.IsIOS()))
+                {
+                    ReleaseObjectiveCObjectSafe(_tempMtlBuffer);
+                }
+                _pinnedBlock?.Dispose();
+            }
+            else
+            {
+                _scratch.Dispose();
+            }
+        }
+    }
+
+    private readonly record struct Metal4GemmGroup(
+        IntPtr Nn,
+        IntPtr Nt,
+        IntPtr Tn,
+        IntPtr Tt,
+        uint TileM,
+        uint TileN,
+        uint ThreadsPerTg)
+    {
+        public IntPtr Select(bool transA, bool transB)
+            => (!transA, !transB) switch
+            {
+                (true, true) => Nn,
+                (true, false) => Nt,
+                (false, true) => Tn,
+                (false, false) => Tt
+            };
+
+        public void ReleaseAll()
+        {
+            ReleaseObjectiveCObjectSafe(Nn);
+            ReleaseObjectiveCObjectSafe(Nt);
+            ReleaseObjectiveCObjectSafe(Tn);
+            ReleaseObjectiveCObjectSafe(Tt);
+        }
+    }
+
     private sealed class ScratchEntry
     {
         public UnifiedMemoryBlock<byte> Block;
@@ -1180,6 +1742,14 @@ internal static unsafe class MetalGemmKernel
     private static MetalComputePipeline? s_psoFlashAttentionF32Sg;
     private static UnifiedMemoryBlock<float>? s_dummyBuffer;
 
+    private static bool s_hasMetal4TensorOps;
+    private static IntPtr s_metal4Library;
+    private static Metal4GemmGroup s_m4Fp32;
+    private static Metal4GemmGroup s_m4Fp16F16;
+    private static Metal4GemmGroup s_m4Fp16F32;
+    private static Metal4GemmGroup s_m4Bf16Bf16;
+    private static Metal4GemmGroup s_m4Bf16F32;
+
     static MetalGemmKernel()
     {
         AppDomain.CurrentDomain.ProcessExit += static (_, _) => Cleanup();
@@ -1188,6 +1758,187 @@ internal static unsafe class MetalGemmKernel
     public static bool IsSupported => EnsureInitialized();
     public static string DeviceName => EnsureInitialized() && s_engine != null ? s_engine.DeviceInfo.DeviceName : string.Empty;
     internal static MetalComputeEngine? Engine => EnsureInitialized() ? s_engine : null;
+    internal static bool HasMetal4TensorOps => EnsureInitialized() && s_hasMetal4TensorOps;
+
+    private static void ReleaseObjectiveCObjectSafe(IntPtr handle)
+    {
+        if (handle == IntPtr.Zero) return;
+        if (OperatingSystem.IsMacOS() || OperatingSystem.IsIOS())
+        {
+            try { ReleaseObjectiveCObjectApple(handle); }
+            catch { /* Ignore during process teardown */ }
+        }
+    }
+
+    [SupportedOSPlatform("macos")]
+    [SupportedOSPlatform("ios")]
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static void ReleaseObjectiveCObjectApple(IntPtr handle)
+    {
+        IntPtr pool = AutoreleasePoolPushNative();
+        try
+        {
+            ObjcReleaseNative(handle);
+        }
+        finally
+        {
+            AutoreleasePoolPopNative(pool);
+        }
+    }
+
+    [SupportedOSPlatform("macos")]
+    [SupportedOSPlatform("ios")]
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static IntPtr TryCreateNoCopyBufferApple(IntPtr device, IntPtr alignedPtr, nuint alignedByteLength)
+    {
+        if (device == IntPtr.Zero || alignedPtr == IntPtr.Zero || alignedByteLength < ApplePageBytes)
+            return IntPtr.Zero;
+        if (((nuint)alignedPtr & ApplePageMask) != 0 || (alignedByteLength & ApplePageMask) != 0)
+            return IntPtr.Zero;
+
+        IntPtr pool = AutoreleasePoolPushNative();
+        try
+        {
+            return MsgSend_NewBufferNoCopy(
+                device,
+                AppleExtraSelectors.NewBufferWithBytesNoCopy,
+                alignedPtr,
+                alignedByteLength,
+                (nuint)MTLResourceOptions.StorageModeShared,
+                IntPtr.Zero);
+        }
+        catch
+        {
+            return IntPtr.Zero;
+        }
+        finally
+        {
+            AutoreleasePoolPopNative(pool);
+        }
+    }
+
+    private static HostTensorBinding<T> BindHostTensorRead<T>(Tensor<T> tensor) where T : unmanaged
+    {
+        if (TryBindHostTensorZeroCopy(tensor, out var zeroCopy))
+        {
+            return zeroCopy;
+        }
+
+        var span = tensor.AsSpan();
+        var scratch = RentScratch<T>(span.Length);
+        span.CopyTo(new Span<T>(scratch.HostPtr, span.Length));
+        return new HostTensorBinding<T>(scratch);
+    }
+
+    private static HostTensorBinding<T> BindHostTensorWrite<T>(Tensor<T> tensor, bool disallowZeroCopy) where T : unmanaged
+    {
+        if (!disallowZeroCopy && TryBindHostTensorZeroCopy(tensor, out var zeroCopy))
+        {
+            return zeroCopy;
+        }
+
+        int count = checked((int)tensor.ElementCount);
+        return new HostTensorBinding<T>(RentScratch<T>(count));
+    }
+
+    private static bool TryBindHostTensorZeroCopy<T>(Tensor<T> tensor, out HostTensorBinding<T> binding) where T : unmanaged
+    {
+        binding = default;
+        if ((!OperatingSystem.IsMacOS() && !OperatingSystem.IsIOS()) || s_engine == null || !tensor.IsContiguous)
+        {
+            return false;
+        }
+
+        IntPtr device = s_engine.DeviceHandle;
+        if (device == IntPtr.Zero)
+        {
+            return false;
+        }
+
+        NativeMemoryBlock<T> block = tensor.MemoryBlock;
+        T* rawBasePtr = block.Pointer;
+        nuint allocBytes = block.AllocatedByteLength;
+        if (rawBasePtr == null || allocBytes < ApplePageBytes)
+        {
+            return false;
+        }
+
+        if (((nuint)rawBasePtr & ApplePageMask) != 0 || (allocBytes & ApplePageMask) != 0)
+        {
+            return false;
+        }
+
+        ulong byteOffset64 = checked((ulong)tensor.ElementOffset * (ulong)sizeof(T));
+        if ((byteOffset64 & 15UL) != 0UL)
+        {
+            return false;
+        }
+
+        ulong byteLen64 = checked((ulong)tensor.ElementCount * (ulong)sizeof(T));
+        if (byteLen64 == 0UL || checked(byteOffset64 + byteLen64) > allocBytes)
+        {
+            return false;
+        }
+
+        if (!block.TryAddRef())
+        {
+            return false;
+        }
+
+        bool handOffBlockRef = false;
+        try
+        {
+            if (block.OwnsMemory)
+            {
+                IntPtr baseAddr = (IntPtr)rawBasePtr;
+                var lease = block.GetOrAttachGpuResource(() =>
+                {
+                    if (!OperatingSystem.IsMacOS() && !OperatingSystem.IsIOS()) return null;
+                    IntPtr h = TryCreateNoCopyBufferApple(device, baseAddr, allocBytes);
+                    return h != IntPtr.Zero ? new CachedNoCopyBufferLease(device, h) : null;
+                });
+
+                if (lease != null && lease.DeviceHandle == device)
+                {
+                    IntPtr cachedHandle = lease.BufferHandle;
+                    if (cachedHandle != IntPtr.Zero)
+                    {
+                        binding = new HostTensorBinding<T>(block, cachedHandle, checked((nuint)byteOffset64));
+                        handOffBlockRef = true;
+                        return true;
+                    }
+                }
+            }
+
+            if (OperatingSystem.IsMacOS() || OperatingSystem.IsIOS())
+            {
+                IntPtr tempHandle = TryCreateNoCopyBufferApple(device, (IntPtr)rawBasePtr, allocBytes);
+                if (tempHandle != IntPtr.Zero)
+                {
+                    binding = new HostTensorBinding<T>(block, tempHandle, checked((nuint)byteOffset64), tempHandle);
+                    handOffBlockRef = true;
+                    return true;
+                }
+            }
+
+            return false;
+        }
+        finally
+        {
+            if (!handOffBlockRef)
+            {
+                block.Dispose();
+            }
+        }
+    }
+
+    internal static bool IsZeroCopyEligibleForTesting<T>(Tensor<T> tensor) where T : unmanaged
+    {
+        if (!EnsureInitialized()) return false;
+        if (!TryBindHostTensorZeroCopy(tensor, out var bind)) return false;
+        bind.Dispose();
+        return true;
+    }
 
     private static ScratchLease RentScratch<T>(int elementCount) where T : unmanaged
     {
@@ -1198,7 +1949,6 @@ internal static unsafe class MetalGemmKernel
         {
             lock (s_scratchLock)
             {
-                // Best-fit existing idle slot
                 int bestIdx = -1;
                 long bestSize = long.MaxValue;
                 for (int i = 0; i < s_scratchPool.Count; i++)
@@ -1217,7 +1967,6 @@ internal static unsafe class MetalGemmKernel
                     return new ScratchLease(entry);
                 }
 
-                // Evict smallest idle slot if growing would exceed budget
                 if (s_scratchPool.Count >= MaxScratchSlots || s_totalPooledBytes + bytes > MaxTotalPooledBytes)
                 {
                     for (int i = s_scratchPool.Count - 1; i >= 0; i--)
@@ -1265,24 +2014,7 @@ internal static unsafe class MetalGemmKernel
     {
         lock (s_lock)
         {
-            DisposeScratchPool();
-            s_dummyBuffer?.Dispose();
-            s_dummyBuffer = null;
-
-            s_psoGemmFp32 = null;
-            s_psoGemmFp16F16 = null;
-            s_psoGemmFp16F32 = null;
-            s_psoGemmBf16Bf16 = null;
-            s_psoGemmBf16F32 = null;
-            s_psoFlashAttentionF32 = null;
-            s_psoFlashAttentionF32Sg = null;
-
-            if (s_engine != null)
-            {
-                try { s_engine.Dispose(); }
-                catch (Exception ex) { _ = ex; }
-                s_engine = null;
-            }
+            CleanupHandlesLocked();
             s_available = false;
             s_initialized = false;
         }
@@ -1325,9 +2057,30 @@ internal static unsafe class MetalGemmKernel
         }
     }
 
+    private static void CleanupMetal4Locked()
+    {
+        s_hasMetal4TensorOps = false;
+        s_m4Fp32.ReleaseAll();
+        s_m4Fp16F16.ReleaseAll();
+        s_m4Fp16F32.ReleaseAll();
+        s_m4Bf16Bf16.ReleaseAll();
+        s_m4Bf16F32.ReleaseAll();
+        s_m4Fp32 = default;
+        s_m4Fp16F16 = default;
+        s_m4Fp16F32 = default;
+        s_m4Bf16Bf16 = default;
+        s_m4Bf16F32 = default;
+        if (s_metal4Library != IntPtr.Zero)
+        {
+            ReleaseObjectiveCObjectSafe(s_metal4Library);
+            s_metal4Library = IntPtr.Zero;
+        }
+    }
+
     private static void CleanupHandlesLocked()
     {
         DisposeScratchPool();
+        CleanupMetal4Locked();
         s_dummyBuffer?.Dispose();
         s_dummyBuffer = null;
         s_psoGemmFp32 = null;
@@ -1360,7 +2113,144 @@ internal static unsafe class MetalGemmKernel
         s_psoFlashAttentionF32Sg = engine.CompilePipeline(MetalTensorKernelSource, "flash_attention_fwd_f32_sg");
         s_dummyBuffer = engine.AllocateUnifiedMemory<float>(4);
         s_engine = engine;
+
+        if ((OperatingSystem.IsMacOS() || OperatingSystem.IsIOS()) &&
+            engine.FamilyInfo.MetalGpuFamily >= MTLGPUFamily.Apple10)
+        {
+            TryInitializeMetal4TensorOpsApple(engine.DeviceHandle);
+        }
+
         return true;
+    }
+
+    [SupportedOSPlatform("macos")]
+    [SupportedOSPlatform("ios")]
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static void TryInitializeMetal4TensorOpsApple(IntPtr device)
+    {
+        if (device == IntPtr.Zero) return;
+        try
+        {
+            IntPtr lib = TryCompileMetal4LibraryApple(device, Metal4TensorOpsKernelSource, MtlLanguageVersion4_1);
+            if (lib == IntPtr.Zero)
+            {
+                lib = TryCompileMetal4LibraryApple(device, Metal4TensorOpsKernelSource, MtlLanguageVersion4_0);
+            }
+            if (lib == IntPtr.Zero)
+            {
+                return;
+            }
+
+            s_metal4Library = lib;
+            s_m4Fp32 = CreateMetal4Group(device, lib, "m4_fp32", tileM: 32u, tileN: 32u, threadsPerTg: 32u);
+            s_m4Fp16F16 = CreateMetal4Group(device, lib, "m4_fp16_f16", tileM: 64u, tileN: 128u, threadsPerTg: 128u);
+            s_m4Fp16F32 = CreateMetal4Group(device, lib, "m4_fp16_f32", tileM: 64u, tileN: 128u, threadsPerTg: 128u);
+            s_m4Bf16Bf16 = CreateMetal4Group(device, lib, "m4_bf16_bf16", tileM: 64u, tileN: 128u, threadsPerTg: 128u);
+            s_m4Bf16F32 = CreateMetal4Group(device, lib, "m4_bf16_f32", tileM: 64u, tileN: 128u, threadsPerTg: 128u);
+            s_hasMetal4TensorOps = true;
+        }
+        catch
+        {
+            CleanupMetal4Locked();
+        }
+    }
+
+    [SupportedOSPlatform("macos")]
+    [SupportedOSPlatform("ios")]
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static IntPtr TryCompileMetal4LibraryApple(IntPtr device, string mslSource, nuint languageVersion)
+    {
+        IntPtr pool = AutoreleasePoolPushNative();
+        IntPtr opts = IntPtr.Zero;
+        try
+        {
+            if (AppleExtraSelectors.MtlCompileOptionsClass == IntPtr.Zero ||
+                AppleExtraSelectors.NsStringClass == IntPtr.Zero)
+            {
+                return IntPtr.Zero;
+            }
+
+            opts = MsgSend_IntPtr(MsgSend_IntPtr(AppleExtraSelectors.MtlCompileOptionsClass, AppleExtraSelectors.Alloc), AppleExtraSelectors.Init);
+            if (opts == IntPtr.Zero)
+            {
+                return IntPtr.Zero;
+            }
+
+            MsgSend_Void_NUInt(opts, AppleExtraSelectors.SetLanguageVersion, languageVersion);
+
+            byte[] utf8 = Encoding.UTF8.GetBytes(mslSource + "\0");
+            IntPtr nsSource;
+            fixed (byte* pUtf8 = utf8)
+            {
+                nsSource = MsgSend_IntPtr_IntPtr(AppleExtraSelectors.NsStringClass, AppleExtraSelectors.StringWithUtf8String, (IntPtr)pUtf8);
+            }
+            if (nsSource == IntPtr.Zero)
+            {
+                return IntPtr.Zero;
+            }
+
+            IntPtr nsError = IntPtr.Zero;
+            return MsgSend_NewLibraryWithOptions(
+                device,
+                AppleExtraSelectors.NewLibraryWithSourceOptionsError,
+                nsSource,
+                opts,
+                ref nsError);
+        }
+        catch
+        {
+            return IntPtr.Zero;
+        }
+        finally
+        {
+            if (opts != IntPtr.Zero)
+            {
+                ObjcReleaseNative(opts);
+            }
+            AutoreleasePoolPopNative(pool);
+        }
+    }
+
+    private static Metal4GemmGroup CreateMetal4Group(IntPtr device, IntPtr library, string prefix, uint tileM, uint tileN, uint threadsPerTg)
+    {
+        IntPtr nn = CreateMetal4PsoOrThrow(device, library, $"{prefix}_nn");
+        IntPtr nt = IntPtr.Zero;
+        IntPtr tn = IntPtr.Zero;
+        IntPtr tt = IntPtr.Zero;
+        try
+        {
+            nt = CreateMetal4PsoOrThrow(device, library, $"{prefix}_nt");
+            tn = CreateMetal4PsoOrThrow(device, library, $"{prefix}_tn");
+            tt = CreateMetal4PsoOrThrow(device, library, $"{prefix}_tt");
+            return new Metal4GemmGroup(nn, nt, tn, tt, tileM, tileN, threadsPerTg);
+        }
+        catch
+        {
+            ReleaseObjectiveCObjectSafe(tt);
+            ReleaseObjectiveCObjectSafe(tn);
+            ReleaseObjectiveCObjectSafe(nt);
+            ReleaseObjectiveCObjectSafe(nn);
+            throw;
+        }
+    }
+
+    private static IntPtr CreateMetal4PsoOrThrow(IntPtr device, IntPtr library, string functionName)
+    {
+        var rt = MetalDriver.NativeRuntime;
+        IntPtr fn = rt.GetFunction(library, functionName);
+        if (fn == IntPtr.Zero)
+            throw new InvalidOperationException($"Metal 4 function '{functionName}' not found.");
+        try
+        {
+            IntPtr pso = rt.CreateComputePipelineState(device, fn, out string? err);
+            if (pso == IntPtr.Zero)
+                throw new InvalidOperationException($"Metal 4 PSO creation failed for '{functionName}': {err}");
+            return pso;
+        }
+        finally
+        {
+            rt.ReleaseObject(fn);
+        }
     }
 
     public static bool ExecuteResident(
@@ -1430,7 +2320,7 @@ internal static unsafe class MetalGemmKernel
                 nuint offA = checked((nuint)((ulong)a.ElementOffset * (ulong)sizeof(TA)));
                 nuint offB = checked((nuint)((ulong)b.ElementOffset * (ulong)sizeof(TB)));
                 nuint offC = checked((nuint)((ulong)c.ElementOffset * (ulong)sizeof(TC)));
-                return LaunchGemm(pso, hA, offA, hB, offB, hC, offC, (uint)m, (uint)n, (uint)k, transposeA, transposeB);
+                return LaunchGemmTyped<TA, TB, TC>(pso, hA, offA, hB, offB, hC, offC, (uint)m, (uint)n, (uint)k, transposeA, transposeB, allowMetal4: true);
             }
 
             if (a.DevicePointer == IntPtr.Zero || b.DevicePointer == IntPtr.Zero || c.DevicePointer == IntPtr.Zero)
@@ -1445,7 +2335,7 @@ internal static unsafe class MetalGemmKernel
             new ReadOnlySpan<TA>((void*)a.DevicePointer, countA).CopyTo(new Span<TA>(uA.HostPtr, countA));
             new ReadOnlySpan<TB>((void*)b.DevicePointer, countB).CopyTo(new Span<TB>(uB.HostPtr, countB));
 
-            if (!LaunchGemm(pso, uA.BufferHandle, 0, uB.BufferHandle, 0, uC.BufferHandle, 0, (uint)m, (uint)n, (uint)k, transposeA, transposeB))
+            if (!LaunchGemmTyped<TA, TB, TC>(pso, uA.BufferHandle, 0, uB.BufferHandle, 0, uC.BufferHandle, 0, (uint)m, (uint)n, (uint)k, transposeA, transposeB, allowMetal4: true))
                 return false;
 
             new ReadOnlySpan<TC>(uC.HostPtr, countC).CopyTo(new Span<TC>((void*)c.DevicePointer, countC));
@@ -1466,6 +2356,29 @@ internal static unsafe class MetalGemmKernel
         where TA : unmanaged
         where TB : unmanaged
         where TC : unmanaged
+        => ExecuteCore(a, b, c, transposeA, transposeB, allowMetal4: true);
+
+    internal static bool ExecuteSimdgroupMatrixOnlyForTesting<TA, TB, TC>(
+        Tensor<TA> a,
+        Tensor<TB> b,
+        Tensor<TC> c,
+        bool transposeA,
+        bool transposeB)
+        where TA : unmanaged
+        where TB : unmanaged
+        where TC : unmanaged
+        => ExecuteCore(a, b, c, transposeA, transposeB, allowMetal4: false);
+
+    private static bool ExecuteCore<TA, TB, TC>(
+        Tensor<TA> a,
+        Tensor<TB> b,
+        Tensor<TC> c,
+        bool transposeA,
+        bool transposeB,
+        bool allowMetal4)
+        where TA : unmanaged
+        where TB : unmanaged
+        where TC : unmanaged
     {
         if (!EnsureInitialized() || s_engine == null)
             return false;
@@ -1479,13 +2392,13 @@ internal static unsafe class MetalGemmKernel
         int n = transposeB ? b.Shape[0] : b.Shape[1];
         if (m == 0 || k == 0 || n == 0)
         {
-            if (m > 0 && n > 0) c.AsSpan().Clear();
+            if (m > 0 && n > 0) c.Fill(default);
             return true;
         }
 
-        Tensor<TA>? aContig = (a.IsContiguous && a.ElementOffset == 0) ? null : a.Contiguous();
-        Tensor<TB>? bContig = (b.IsContiguous && b.ElementOffset == 0) ? null : b.Contiguous();
-        Tensor<TC>? cContig = (c.IsContiguous && c.ElementOffset == 0) ? null : new Tensor<TC>(c.Shape);
+        Tensor<TA>? aContig = a.IsContiguous ? null : a.Contiguous();
+        Tensor<TB>? bContig = b.IsContiguous ? null : b.Contiguous();
+        Tensor<TC>? cContig = c.IsContiguous ? null : new Tensor<TC>(c.Shape);
 
         try
         {
@@ -1493,27 +2406,30 @@ internal static unsafe class MetalGemmKernel
             var bSrc = bContig ?? b;
             var cDst = cContig ?? c;
 
-            var aSpan = aSrc.AsSpan();
-            var bSpan = bSrc.AsSpan();
-            var cSpan = cDst.AsSpan();
-            using var bufA = RentScratch<TA>(aSpan.Length);
-            using var bufB = RentScratch<TB>(bSpan.Length);
-            using var bufC = RentScratch<TC>(cSpan.Length);
-            aSpan.CopyTo(new Span<TA>(bufA.HostPtr, aSpan.Length));
-            bSpan.CopyTo(new Span<TB>(bufB.HostPtr, bSpan.Length));
+            bool cAliasesInputs = ReferenceEquals(cDst.MemoryBlock, aSrc.MemoryBlock) ||
+                                  ReferenceEquals(cDst.MemoryBlock, bSrc.MemoryBlock);
 
-            if (!LaunchGemm(
+            using var bindA = BindHostTensorRead(aSrc);
+            using var bindB = BindHostTensorRead(bSrc);
+            using var bindC = BindHostTensorWrite(cDst, disallowZeroCopy: cAliasesInputs);
+
+            if (!LaunchGemmTyped<TA, TB, TC>(
                 pso,
-                bufA.BufferHandle, 0,
-                bufB.BufferHandle, 0,
-                bufC.BufferHandle, 0,
+                bindA.BufferHandle, bindA.ByteOffset,
+                bindB.BufferHandle, bindB.ByteOffset,
+                bindC.BufferHandle, bindC.ByteOffset,
                 (uint)m, (uint)n, (uint)k,
-                transposeA, transposeB))
+                transposeA, transposeB,
+                allowMetal4))
             {
                 return false;
             }
 
-            new ReadOnlySpan<TC>(bufC.HostPtr, cSpan.Length).CopyTo(cSpan);
+            if (!bindC.IsZeroCopy)
+            {
+                bindC.CommitWriteBack(cDst.AsSpan());
+            }
+
             if (cContig != null)
             {
                 Tensor<TC>.CopyElements(cContig, c);
@@ -1579,60 +2495,67 @@ internal static unsafe class MetalGemmKernel
 
         try
         {
-            var qSpan = q.AsSpan();
-            var kSpan = k.AsSpan();
-            var vSpan = v.AsSpan();
-            var oSpan = output.AsSpan();
-            using var bufQ = RentScratch<float>(qSpan.Length);
-            using var bufK = RentScratch<float>(kSpan.Length);
-            using var bufV = RentScratch<float>(vSpan.Length);
-            using var bufO = RentScratch<float>(oSpan.Length);
-            qSpan.CopyTo(new Span<float>(bufQ.HostPtr, qSpan.Length));
-            kSpan.CopyTo(new Span<float>(bufK.HostPtr, kSpan.Length));
-            vSpan.CopyTo(new Span<float>(bufV.HostPtr, vSpan.Length));
+            bool outAliases = ReferenceEquals(output.MemoryBlock, q.MemoryBlock) ||
+                              ReferenceEquals(output.MemoryBlock, k.MemoryBlock) ||
+                              ReferenceEquals(output.MemoryBlock, v.MemoryBlock) ||
+                              (mask != null && ReferenceEquals(output.MemoryBlock, mask.MemoryBlock));
 
-            ScratchLease bufMask = default;
-            ScratchLease bufL = default;
+            using var bindQ = BindHostTensorRead(q);
+            using var bindK = BindHostTensorRead(k);
+            using var bindV = BindHostTensorRead(v);
+            using var bindO = BindHostTensorWrite(output, disallowZeroCopy: outAliases);
+
+            HostTensorBinding<float> bindMask = default;
+            HostTensorBinding<float> bindL = default;
+            bool hasMaskBind = false;
+            bool hasLBind = false;
             try
             {
                 if (mask != null)
                 {
-                    var mSpan = mask.AsSpan();
-                    bufMask = RentScratch<float>(mSpan.Length);
-                    mSpan.CopyTo(new Span<float>(bufMask.HostPtr, mSpan.Length));
+                    bindMask = BindHostTensorRead(mask);
+                    hasMaskBind = true;
                 }
                 if (logSumExpOut != null)
                 {
-                    bufL = RentScratch<float>(checked((int)logSumExpOut.ElementCount));
+                    bool lAliases = ReferenceEquals(logSumExpOut.MemoryBlock, q.MemoryBlock) ||
+                                    ReferenceEquals(logSumExpOut.MemoryBlock, k.MemoryBlock) ||
+                                    ReferenceEquals(logSumExpOut.MemoryBlock, v.MemoryBlock) ||
+                                    ReferenceEquals(logSumExpOut.MemoryBlock, output.MemoryBlock) ||
+                                    (mask != null && ReferenceEquals(logSumExpOut.MemoryBlock, mask.MemoryBlock));
+                    bindL = BindHostTensorWrite(logSumExpOut, disallowZeroCopy: lAliases);
+                    hasLBind = true;
                 }
 
                 FlashAttentionKernels.ExtractMaskDims(mask, out int maskRank, out int d0, out int d1, out int d2, out int d3);
 
                 bool ok = LaunchFlashAttention(
-                    bufQ.BufferHandle, 0,
-                    bufK.BufferHandle, 0,
-                    bufV.BufferHandle, 0,
-                    mask != null ? bufMask.BufferHandle : s_dummyBuffer.DevicePointer, 0,
-                    bufO.BufferHandle, 0,
-                    logSumExpOut != null ? bufL.BufferHandle : s_dummyBuffer.DevicePointer, 0,
+                    bindQ.BufferHandle, bindQ.ByteOffset,
+                    bindK.BufferHandle, bindK.ByteOffset,
+                    bindV.BufferHandle, bindV.ByteOffset,
+                    hasMaskBind ? bindMask.BufferHandle : s_dummyBuffer.DevicePointer, hasMaskBind ? bindMask.ByteOffset : 0,
+                    bindO.BufferHandle, bindO.ByteOffset,
+                    hasLBind ? bindL.BufferHandle : s_dummyBuffer.DevicePointer, hasLBind ? bindL.ByteOffset : 0,
                     batch, headsQ, headsKv, seqQ, seqK, headDimK, headDimV,
                     scale, isCausal, mask != null, logSumExpOut != null,
                     maskRank, d0, d1, d2, d3);
 
                 if (!ok) return false;
 
-                new ReadOnlySpan<float>(bufO.HostPtr, oSpan.Length).CopyTo(oSpan);
-                if (logSumExpOut != null)
+                if (!bindO.IsZeroCopy)
                 {
-                    int lLen = checked((int)logSumExpOut.ElementCount);
-                    new ReadOnlySpan<float>(bufL.HostPtr, lLen).CopyTo(logSumExpOut.AsSpan());
+                    bindO.CommitWriteBack(output.AsSpan());
+                }
+                if (hasLBind && !bindL.IsZeroCopy)
+                {
+                    bindL.CommitWriteBack(logSumExpOut!.AsSpan());
                 }
                 return true;
             }
             finally
             {
-                bufMask.Dispose();
-                bufL.Dispose();
+                if (hasMaskBind) bindMask.Dispose();
+                if (hasLBind) bindL.Dispose();
             }
         }
         catch
@@ -1800,20 +2723,99 @@ internal static unsafe class MetalGemmKernel
         return null;
     }
 
-    private static bool LaunchGemm(
-        MetalComputePipeline pso,
+    private static bool TrySelectMetal4Pipeline<TA, TB, TC>(
+        uint m, uint n, uint k,
+        bool transposeA, bool transposeB,
+        nuint offA, nuint offB, nuint offC,
+        out IntPtr psoHandle,
+        out uint tileM,
+        out uint tileN,
+        out uint threadsPerTg)
+        where TA : unmanaged
+        where TB : unmanaged
+        where TC : unmanaged
+    {
+        psoHandle = IntPtr.Zero;
+        tileM = 64u;
+        tileN = 64u;
+        threadsPerTg = 128u;
+
+        if (!s_hasMetal4TensorOps || ((offA | offB | offC) & 15u) != 0u)
+            return false;
+        if ((ulong)m * k > int.MaxValue || (ulong)k * n > int.MaxValue || (ulong)m * n > int.MaxValue)
+            return false;
+
+        Metal4GemmGroup grp;
+        if (typeof(TA) == typeof(float) && typeof(TB) == typeof(float) && typeof(TC) == typeof(float))
+        {
+            // Below 1536x1536, Tier-1 zero-spill streamed simdgroup_matrix (0.61 ms / 3.52 TFLOPS at 1024^3)
+            // beats Metal 4 matmul2d; at >= 1536x1536, Metal 4 matmul2d reaches 4.77 TFLOPS.
+            if ((ulong)m * n < 1536UL * 1536UL)
+                return false;
+            grp = s_m4Fp32;
+        }
+        else if (typeof(TA) == typeof(Half) && typeof(TB) == typeof(Half) && typeof(TC) == typeof(Half))
+        {
+            grp = s_m4Fp16F16;
+        }
+        else if (typeof(TA) == typeof(Half) && typeof(TB) == typeof(Half) && typeof(TC) == typeof(float))
+        {
+            grp = s_m4Fp16F32;
+        }
+        else if (typeof(TA) == typeof(BFloat16) && typeof(TB) == typeof(BFloat16) && typeof(TC) == typeof(BFloat16))
+        {
+            grp = s_m4Bf16Bf16;
+        }
+        else if (typeof(TA) == typeof(BFloat16) && typeof(TB) == typeof(BFloat16) && typeof(TC) == typeof(float))
+        {
+            grp = s_m4Bf16F32;
+        }
+        else
+        {
+            return false;
+        }
+
+        psoHandle = grp.Select(transposeA, transposeB);
+        tileM = grp.TileM;
+        tileN = grp.TileN;
+        threadsPerTg = grp.ThreadsPerTg;
+        return psoHandle != IntPtr.Zero;
+    }
+
+    private static bool LaunchGemmTyped<TA, TB, TC>(
+        MetalComputePipeline fallbackPso,
         IntPtr hA, nuint offA,
         IntPtr hB, nuint offB,
         IntPtr hC, nuint offC,
         uint m, uint n, uint k,
-        bool transposeA, bool transposeB)
+        bool transposeA, bool transposeB,
+        bool allowMetal4)
+        where TA : unmanaged
+        where TB : unmanaged
+        where TC : unmanaged
     {
         if (s_engine == null || !s_engine.IsInitialized)
             return false;
 
         var paramsNative = new GemmParamsNative(m, n, k, transposeA ? 1u : 0u, transposeB ? 1u : 0u);
-        bool isHalfTile64 = ReferenceEquals(pso, s_psoGemmFp16F16) || ReferenceEquals(pso, s_psoGemmFp16F32);
-        uint tile = isHalfTile64 ? 64u : 32u;
+
+        if (allowMetal4 && TrySelectMetal4Pipeline<TA, TB, TC>(
+            m, n, k, transposeA, transposeB, offA, offB, offC,
+            out IntPtr m4Pso, out uint m4TileM, out uint m4TileN, out uint m4Threads))
+        {
+            uint m4GridX = (n + m4TileN - 1u) / m4TileN;
+            uint m4GridY = (m + m4TileM - 1u) / m4TileM;
+            return DispatchNativePsoSync(
+                m4Pso,
+                MTLSize.Create2D(m4GridX, m4GridY),
+                MTLSize.Create1D(m4Threads),
+                hA, offA,
+                hB, offB,
+                hC, offC,
+                in paramsNative);
+        }
+
+        const uint tile = 64u;
         uint gridX = (n + tile - 1u) / tile;
         uint gridY = (m + tile - 1u) / tile;
 
@@ -1829,7 +2831,7 @@ internal static unsafe class MetalGemmKernel
                 ];
                 ReadOnlySpan<byte> paramBytes = MemoryMarshal.AsBytes(MemoryMarshal.CreateReadOnlySpan(ref paramsNative, 1));
                 s_engine.DispatchCompute(
-                    pso,
+                    fallbackPso,
                     MTLSize.Create2D(gridX, gridY),
                     MTLSize.Create1D(128),
                     bindings,
@@ -1841,6 +2843,68 @@ internal static unsafe class MetalGemmKernel
             catch
             {
                 return false;
+            }
+        }
+    }
+
+    private static bool DispatchNativePsoSync(
+        IntPtr psoHandle,
+        MTLSize grid,
+        MTLSize threadsPerTg,
+        IntPtr hA, nuint offA,
+        IntPtr hB, nuint offB,
+        IntPtr hC, nuint offC,
+        in GemmParamsNative paramsNative)
+    {
+        if (s_engine == null || !s_engine.IsInitialized || psoHandle == IntPtr.Zero)
+            return false;
+
+        var rt = MetalDriver.NativeRuntime;
+        lock (s_lock)
+        {
+            IntPtr cmdBuffer = IntPtr.Zero;
+            IntPtr encoder = IntPtr.Zero;
+            bool ended = false;
+            try
+            {
+                cmdBuffer = rt.CreateCommandBuffer(s_engine.CommandQueueHandle);
+                encoder = rt.CreateComputeCommandEncoder(cmdBuffer);
+                rt.SetComputePipelineState(encoder, psoHandle);
+                rt.SetBuffer(encoder, hA, offA, 0);
+                rt.SetBuffer(encoder, hB, offB, 1);
+                rt.SetBuffer(encoder, hC, offC, 2);
+
+                GemmParamsNative localParams = paramsNative;
+                ReadOnlySpan<byte> paramBytes = MemoryMarshal.AsBytes(MemoryMarshal.CreateReadOnlySpan(ref localParams, 1));
+                rt.SetBytes(encoder, paramBytes, 3);
+
+                rt.DispatchThreadgroups(encoder, grid, threadsPerTg);
+                rt.EndEncoding(encoder);
+                ended = true;
+
+                rt.Commit(cmdBuffer);
+                rt.WaitUntilCompleted(cmdBuffer);
+                return true;
+            }
+            catch
+            {
+                return false;
+            }
+            finally
+            {
+                if (encoder != IntPtr.Zero)
+                {
+                    if (!ended)
+                    {
+                        try { rt.EndEncoding(encoder); }
+                        catch { /* Best-effort encoder teardown */ }
+                    }
+                    rt.ReleaseObject(encoder);
+                }
+                if (cmdBuffer != IntPtr.Zero)
+                {
+                    rt.ReleaseObject(cmdBuffer);
+                }
             }
         }
     }

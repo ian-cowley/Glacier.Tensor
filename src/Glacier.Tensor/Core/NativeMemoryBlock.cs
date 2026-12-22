@@ -11,17 +11,23 @@ namespace Glacier.Tensor.Core;
 /// </summary>
 public sealed unsafe class NativeMemoryBlock<T> : IDisposable where T : unmanaged
 {
+    internal const nuint AppleVmPageAlignment = 16384;
+
     private T* _pointer;
     private readonly long _elementCount;
     private readonly nuint _byteLength;
+    private readonly nuint _allocatedByteLength;
     private readonly bool _ownsMemory;
     private readonly IDisposable? _lifetimeOwner;
+    private IDisposable? _associatedGpuResource;
     private int _refCount;
     private int _disposed;
 
     public T* Pointer => _pointer;
     public long ElementCount => _elementCount;
     public nuint ByteLength => _byteLength;
+    internal nuint AllocatedByteLength => _allocatedByteLength;
+    internal bool OwnsMemory => _ownsMemory;
     public bool IsDisposed => Volatile.Read(ref _disposed) != 0;
     internal bool HasExclusiveRef => Volatile.Read(ref _refCount) == 1 && Volatile.Read(ref _disposed) == 0;
 
@@ -38,14 +44,35 @@ public sealed unsafe class NativeMemoryBlock<T> : IDisposable where T : unmanage
 
         if (_byteLength > 0)
         {
-            _pointer = (T*)NativeMemory.AlignedAlloc(_byteLength, 64);
-            if (clear)
+            if ((OperatingSystem.IsMacOS() || OperatingSystem.IsIOS()) &&
+                _byteLength >= AppleVmPageAlignment &&
+                _byteLength <= nuint.MaxValue - (AppleVmPageAlignment - 1))
             {
-                NativeMemory.Clear(_pointer, _byteLength);
+                nuint alignedBytes = (_byteLength + (AppleVmPageAlignment - 1)) & ~(AppleVmPageAlignment - 1);
+                _allocatedByteLength = alignedBytes;
+                _pointer = (T*)NativeMemory.AlignedAlloc(alignedBytes, AppleVmPageAlignment);
+                if (clear)
+                {
+                    NativeMemory.Clear(_pointer, alignedBytes);
+                }
+                else if (alignedBytes > _byteLength)
+                {
+                    NativeMemory.Clear((byte*)_pointer + _byteLength, alignedBytes - _byteLength);
+                }
+            }
+            else
+            {
+                _allocatedByteLength = _byteLength;
+                _pointer = (T*)NativeMemory.AlignedAlloc(_byteLength, 64);
+                if (clear)
+                {
+                    NativeMemory.Clear(_pointer, _byteLength);
+                }
             }
         }
         else
         {
+            _allocatedByteLength = 0;
             _pointer = null;
             GC.SuppressFinalize(this);
         }
@@ -61,6 +88,7 @@ public sealed unsafe class NativeMemoryBlock<T> : IDisposable where T : unmanage
         _pointer = externalPointer;
         _elementCount = elementCount;
         _byteLength = checked((nuint)elementCount * (nuint)sizeof(T));
+        _allocatedByteLength = _byteLength;
         _ownsMemory = ownsMemory;
         _lifetimeOwner = lifetimeOwner;
         _refCount = 1;
@@ -75,6 +103,7 @@ public sealed unsafe class NativeMemoryBlock<T> : IDisposable where T : unmanage
     {
         if (Interlocked.Exchange(ref _disposed, 1) == 0)
         {
+            Interlocked.Exchange(ref _associatedGpuResource, null)?.Dispose();
             if (_ownsMemory && _pointer != null)
             {
                 NativeMemory.AlignedFree(_pointer);
@@ -87,6 +116,63 @@ public sealed unsafe class NativeMemoryBlock<T> : IDisposable where T : unmanage
     ~NativeMemoryBlock()
     {
         ReleaseResources();
+    }
+
+    internal bool TryAddRef()
+    {
+        while (true)
+        {
+            int current = Volatile.Read(ref _refCount);
+            if (current <= 0 || Volatile.Read(ref _disposed) != 0)
+            {
+                return false;
+            }
+
+            if (Interlocked.CompareExchange(ref _refCount, current + 1, current) == current)
+            {
+                return true;
+            }
+        }
+    }
+
+    internal TResource? GetOrAttachGpuResource<TResource>(Func<TResource?> factory)
+        where TResource : class, IDisposable
+    {
+        if (!_ownsMemory || Volatile.Read(ref _disposed) != 0)
+        {
+            return null;
+        }
+
+        IDisposable? current = Volatile.Read(ref _associatedGpuResource);
+        if (current is TResource existing)
+        {
+            return existing;
+        }
+        if (current != null)
+        {
+            return null;
+        }
+
+        TResource? created = factory();
+        if (created == null)
+        {
+            return null;
+        }
+
+        if (Volatile.Read(ref _disposed) != 0)
+        {
+            created.Dispose();
+            return null;
+        }
+
+        IDisposable? winner = Interlocked.CompareExchange(ref _associatedGpuResource, created, null);
+        if (winner == null)
+        {
+            return created;
+        }
+
+        created.Dispose();
+        return winner as TResource;
     }
 
     public void AddRef()
